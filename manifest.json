@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "声境音效 SonicScape",
   "plugin_id": "sonic-scape",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "全屏调音台：31 套预设、可拖点 10 段 EQ、三层动态低音、双段亮度、齿音保护、压缩、卷积混响、耳机 crossfeed、R128 响度、AutoEQ 导入。",
   "moekoe": true,
   "minversion": "1.7.0",
@@ -13,9 +13,6 @@
   },
   "permissions": [
     "storage"
-  ],
-  "host_permissions": [
-    "<all_urls>"
   ],
   "content_scripts": [
     {
