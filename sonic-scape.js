@@ -161,6 +161,43 @@ var PRESETS = [
     reverb: { ir: 'none', wet: 0 }, stereo: { width: 0, mid: 0, side: 0, sideLowcut: 0 },
     knobs: { bass: 0, air: 0 }, bass: { on: false }, excite: { type: 'off', drive: 0, air: 0 }, input: { autoLoud: false, gain: 0 }, output: { gain: 0 } } })
 ];
+// 内置预设不得超过 ±10dB 总增益，避免叠加低频 EQ 与顶部旋钮后曲线失控；
+// 用户手动拉满旋钮仍可到 +15/+18dB，自由度不受影响。
+(function normalizePresets() {
+  var fs = 44100;
+  PRESETS.forEach(function (p) {
+    var m = p.modules || {}, bands = m.eq && m.eq.bands;
+    if (!bands || bands.length !== 10) return;
+    var kn = p.knobs || (m && m.knobs) || { bass: 0, air: 0 };
+    var bBase = clamp(+(kn.bass || 0), 0, 100);
+    function peakOf(scale) {
+      var mx = 0;
+      for (var x = 0; x <= 120; x++) {
+        var f = 20 * Math.pow(1000, x / 120), sum = 0;
+        // 近似顶部旋钮贡献，和真实 low shelf 同量级
+        sum += (bBase * scale / 100 * 15) / (1 + Math.pow(f / 88, 2));
+        for (var i = 0; i < 10; i++) {
+          var b = bands[i];
+          var cf = eqCoefs({ type: b.type, freq: b.freq || EQ_FREQS[i], gain: (b.gain || 0) * scale, q: b.q || 1 }, fs);
+          sum += coefMagDb(cf, f, fs);
+        }
+        if (sum > mx) mx = sum;
+      }
+      return mx;
+    }
+    var pk = peakOf(1);
+    if (pk <= 10) return;
+    var lo = 0.2, hi = 1;
+    for (var t = 0; t < 14; t++) {
+      var mid = (lo + hi) / 2;
+      if (peakOf(mid) > 10) hi = mid; else lo = mid;
+    }
+    var s = lo;
+    bands.forEach(function (b) { b.gain = +(b.gain * s).toFixed(1); });
+    if (p.knobs) p.knobs.bass = Math.round(bBase * s);
+    if (m.knobs) m.knobs.bass = Math.round(bBase * s);
+  });
+})();
 var GROUPS = ['基础', '经典音效', '流派', '设备', '场景', '监听'];
 function findPreset(id) {
   for (var i = 0; i < PRESETS.length; i++) if (PRESETS[i].id === id) return PRESETS[i];
@@ -170,7 +207,7 @@ loadState();
 var USER_PRESETS = loadUserPresets();
 var CUSTOM_IR = null, CUSTOM_IR_NAME = '';
 
-﻿
+
 // ---------------- 运行时 ----------------
 var ctx = null, nodes = null, claimed = null, srcNode = null;
 var rms = 0, peak = 0, rmsBuf = null, freqBuf = null;
@@ -402,6 +439,7 @@ function syncVolume() {
   if (!nodes || !claimed) return;
   var v = (claimed.muted === true) ? 0 : (claimed.volume || 1);
   try { nodes.vol.gain.value = v; } catch (e) {}
+  try { if (nodes.bypassVol) nodes.bypassVol.gain.value = v; } catch (e) {}
 }
 
 
@@ -458,9 +496,13 @@ function applyEQ() {
       f.type = b.type || 'peaking';
       f.frequency.value = clamp(b.freq || EQ_FREQS[i], 20, 20000);
       f.Q.value = clamp(b.q || 1, 0.1, 10);
-      f.gain.value = (b.gain || 0) * k;
+      f.gain.value = b.bypass ? 0 : (b.gain || 0) * k;
     } catch (e) {}
   }
+  // 任何 EQ 改动都立即重绘曲线并持久化，不依赖面板 rAF 是否启动
+  ui.eqDirty = true;
+  if (ui.tab === 'eq' && typeof drawEQCurve === 'function') drawEQCurve();
+  saveState();
 }
 var lastCurveKey = '';
 function applyExcite() {
@@ -544,22 +586,38 @@ function applyOutput() {
   if (!nodes) return;
   try { nodes.output.gain.value = dbToGain(clamp(state.modules.output.gain || 0, -24, 12)); } catch (e) {}
 }
-var enabledApplied = null;
+var enabledApplied = null, wiredTo = null;
 function applyEnabled() {
   if (!nodes || !claimed) return;
   syncDyn();
-  if (enabledApplied === state.enabled) return;   // 幂等，状态没变不重连
-  var on = state.enabled;
+  // 关闭时走原音直通，只经过音量与电平表，不进任何音效节点
+  var want;
+  if (state.enabled) {
+    want = nodes.input;
+    if (nodes.bypass) { try { nodes.bypass.disconnect(); } catch (e) {} nodes.bypass = null; }
+  } else {
+    if (!nodes.bypass) {
+      nodes.bypass = ctx.createGain(); nodes.bypass.gain.value = 1;
+      nodes.bypassVol = ctx.createGain();
+      nodes.bypass.connect(nodes.bypassVol);
+      nodes.bypassVol.connect(nodes.analyser);
+    }
+    want = nodes.bypass;
+  }
+  if (enabledApplied === state.enabled && wiredTo === want) return;
   try {
     srcNode.disconnect();
-    if (nodes.bypass) { try { nodes.bypass.disconnect(); } catch (e) {} nodes.bypass = null; }
-    if (on) srcNode.connect(nodes.input);
-    else {
-      nodes.bypass = ctx.createGain(); nodes.bypass.gain.value = 1; nodes.bypass.connect(ctx.destination);
-      srcNode.connect(nodes.bypass);
-    }
-    enabledApplied = on;
+    srcNode.connect(want);
+    enabledApplied = state.enabled;
+    wiredTo = want;
+    syncVolume();
   } catch (e) {}
+  // 周期性核对实际接线，任何路径把 srcNode 断开都能自愈，不必用户重开一次开关
+  if (!applyEnabled.guard) applyEnabled.guard = setInterval(function () {
+    if (!claimed || !nodes || !srcNode || ctx.state === 'closed') return;
+    var want = state.enabled ? nodes.input : nodes.bypass;
+    if (wiredTo !== want) { enabledApplied = null; applyEnabled(); }
+  }, 1500);
 }
 function applyAll() {
   applyInput(); applyBass(); applyEQ(); applyKnobs(); applyExcite(); applyComp(); applyReverb(); applyStereo(); applyCrossfeed(); applyOutput();
@@ -569,6 +627,7 @@ function applyAll() {
 
 // 顶部旋钮：低音 = 静态低架 + 动态低架 + 可选谐波；亮度 = 高架 + 中高轮廓
 function applyKnobs() {
+  if (!state.knobs) state.knobs = { bass: 0, air: 0 };
   if (!nodes || !nodes.knobBass) return;
   var k = clamp(state.intensity, 0, 100) / 100;
   var kn = state.knobs || { bass: 0, air: 0 };
@@ -669,28 +728,36 @@ function applyPreset(id) {
     }
   }
   if (!Array.isArray(base.modules.eq.bands) || base.modules.eq.bands.length !== 10) base.modules.eq = { bands: defaultBands() };
-  // 预设可带旋钮值；不带就保留用户当前的旋钮，像硬件上的 bass/treble
-  if (!state.knobs) state.knobs = { bass: 0, air: 0 };
-  var pk = p.knobs || (p.modules && p.modules.knobs) || null;
-  if (pk) {
-    state.knobs.bass = clamp(+(pk.bass || 0), 0, 100);
-    state.knobs.air = clamp(+(pk.air || 0), 0, 100);
-  }
+  // 预设总带自己的旋钮值；没写就归零，不继承上一个预设的旋钮
+  var pk = p.knobs || (p.modules && p.modules.knobs) || { bass: 0, air: 0 };
+  state.knobs = {
+    bass: clamp(+(pk.bass || 0), 0, 100),
+    air: clamp(+(pk.air || 0), 0, 100)
+  };
   base.knobs = state.knobs;
   base.intensity = state.intensity; base.open = state.open; base.tab = state.tab; base.enabled = state.enabled;
   state.modules = base.modules;
   state.smart = false; state.ab = null;
-  saveState(); applyAll();
+  saveStateNow(); applyAll(); syncUI();
   toast('已切换：' + p.name);
 }
 
 // ---------------- 接管 audio ----------------
 function resume() { if (ctx && ctx.state !== 'running') { try { ctx.resume().catch(function () {}); } catch (e) {} } }
 function onPlay() { claimedPlayed = true; resume(); if (state.smart) startSmart(); }
+// 冷启动时 AudioContext 常在用户手势前创建而被浏览器挂起；任何点击/按键都顺手恢复一次
+document.addEventListener('pointerdown', resume, true);
+document.addEventListener('keydown', resume, true);
+document.addEventListener('visibilitychange', function () { if (!document.hidden) resume(); });
+setInterval(function () { if (ctx && ctx.state !== 'running') resume(); }, 1500);
 function claim(el) {
   if (claimed === el) return;
+  // 主世界可能先接管过这个 audio，不能重复 createMediaElementSource（会静音/抛 InvalidStateError）
+  if (window.__ss_claimed && window.__ss_claimed !== el) {
+    try { window.__ss_claimed.dispatchEvent(new Event('ss-reclaim')); } catch (e) {}
+  }
   if (claimed) { try { if (srcNode) srcNode.disconnect(); } catch (e) {} }
-  claimed = el; window.__ss_el = el; diag.how = 'ctor';
+  claimed = el; window.__ss_el = el; window.__ss_claimed = el; diag.how = 'ctor';
   try { ctx = new (window.AudioContext || window.webkitAudioContext)(); }
   catch (e) { diag.err = 'AudioContext: ' + e.message; return; }
   try { ctx.onstatechange = function () { updateDiag(); }; } catch (e) {}
@@ -704,8 +771,15 @@ function claim(el) {
   resume(); setTimeout(resume, 300); setTimeout(resume, 1000);
   // 保留用户上次的总开关选择；首次默认开。不强制打开，否则关了重启又自己开
   if (typeof state.enabled !== 'boolean') state.enabled = true;
-  enabledApplied = null;   // 让 applyEnabled 按当前状态接线
+  enabledApplied = null; wiredTo = null;   // 让 applyEnabled 按当前状态接线
   applyAll();
+  // 音频元素可能还没设置 src，此时又一次 claim 会复用同一个 AudioContext 和链
+  el.addEventListener('loadstart', function () {
+    if (claimed !== el) return;
+    resume();
+    enabledApplied = null; wiredTo = null;
+    applyEnabled(); syncVolume();
+  }, true);
 }
 function installSetSinkHook(el) {
   var orig = el.setSinkId;
@@ -727,8 +801,14 @@ HTMLMediaElement.prototype.play = function () {
       hookProp(el, 'crossOrigin', function (v) { if (v === 'anonymous') maybeClaim(el); });
       hookProp(el, 'preload', function (v) {
         if (v === 'metadata' && claimed === el) {
-          try { if (srcNode) srcNode.disconnect(); } catch (e) {}
-          claimed = null; srcNode = null; claimedPlayed = false; diag.src = 'skip:probe'; diag.chain = '-';
+          // 宿主偶尔会先建一个 preload=metadata 的探测 audio；它若已开始播放就不能丢
+          if (el.paused && !el.src) {
+            try { if (srcNode) srcNode.disconnect(); } catch (e) {}
+            claimed = null; srcNode = null; claimedPlayed = false; enabledApplied = null; wiredTo = null;
+            diag.src = 'skip:probe'; diag.chain = '-';
+          } else {
+            el.preload = 'auto';
+          }
         }
       });
     } catch (e) {}
@@ -772,6 +852,16 @@ function sampleLevels() {
       rms = Math.sqrt(s / rmsBuf.length); peak = p;
     } catch (e) { rms = 0; peak = 0; }
   }
+  // 面板关闭或 rAF 被节流时，定时器兜底采样，保证电平和诊断始终真实
+  if (!sampleLevels.timer) sampleLevels.timer = setInterval(function () {
+    if (!nodes || !nodes.analyser) return;
+    try {
+      nodes.analyser.getFloatTimeDomainData(rmsBuf);
+      var s = 0, p = 0;
+      for (var i = 0; i < rmsBuf.length; i++) { s += rmsBuf[i] * rmsBuf[i]; var av = Math.abs(rmsBuf[i]); if (av > p) p = av; }
+      rms = Math.sqrt(s / rmsBuf.length); peak = p;
+    } catch (e) {}
+  }, 200);
 }
 function dbVal() { return rms > 0 ? (20 * Math.log10(rms + 1e-9)).toFixed(1) : '-∞'; }
 
@@ -809,7 +899,7 @@ function finishSmart() {
   var target = 0.126, meas = a.loud / n;
   if (meas > 0.0001) { state.modules.input.autoLoud = true; state.modules.input.autoGainDb = +clamp(20 * Math.log10(target / meas), -12, 12).toFixed(2); }
   state.preset = 'smart'; state.smart = true;
-  saveState(); applyAll();
+  saveStateNow(); applyAll(); syncUI();
   window.__ss_lastSmart = { L: +L.toFixed(1), M: +M.toFixed(1), H: +H.toFixed(1), V: +V.toFixed(1), autoGainDb: state.modules.input.autoGainDb };
   toast('智能调音完成', 'ok');
 }
@@ -823,7 +913,7 @@ function toggleSmart(on) {
 // ---------------- 快捷开关 ----------------
 function toggleEnabled(force) {
   state.enabled = (typeof force === 'boolean') ? force : !state.enabled;
-  applyEnabled(); saveState(); updateUI();
+  applyEnabled(); saveState(); updateUI(); syncUI();
   toast(state.enabled ? '音效已开启' : '音效已关闭 · 原音直通', state.enabled ? 'ok' : 'off');
 }
 // 任何调参动作都把总开关打开，避免「关了以后调半天没反应」
@@ -865,20 +955,40 @@ function bindShortcuts() {
   }, true);
 }
 
-// ---------------- UI 基础 ----------------
-var ui = { btn: null, panel: null, diag: null, canvas: null, cctx: null, eqCanvas: null, eqc: null,
-  raf: null, tab: 'eq', knobs: null, bandCtl: [], binds: [], built: false, eqDirty: true, vizOn: false };
+/* ==========================================================================
+   声境音效 SonicScape — 独立 UI 构建与渲染
+   所有 DOM 结构、矢量曲线、交互回读集中在此，音频引擎不碰界面。
+   ========================================================================== */
+
+var ui = { btn: null, panel: null, diag: null, eqCanvas: null, eqc: null,
+  raf: null, tab: 'hero', bandCtl: [], binds: [], eqDirty: true,
+  selBand: 0, presetFilter: '', undo: [], redo: [], syncing: false,
+  fitEQCanvas: null, eqScale: null };
 
 function el(tag, cls, txt) { var e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; }
 function num(v, d) { return (+v).toFixed(d == null ? 2 : d); }
+function fmtHz(f) { return f >= 1000 ? (f / 1000).toFixed(f >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : String(Math.round(f)); }
+function fmtDb(v) { return (v > 0 ? '+' : '') + num(v, 1); }
 
-// 小标题分组
+function snapState() { return JSON.stringify({ modules: state.modules, knobs: state.knobs, intensity: state.intensity, preset: state.preset }); }
+function pushUndo() { try { ui.undo.push(snapState()); if (ui.undo.length > 40) ui.undo.shift(); ui.redo.length = 0; } catch (e) {} }
+function pushUndoInto(arr) { try { arr.push(snapState()); } catch (e) {} }
+function applySnap(s) {
+  try {
+    var o = JSON.parse(s);
+    state.modules = o.modules; state.knobs = o.knobs; state.intensity = o.intensity; state.preset = o.preset;
+    saveStateNow(); applyAll(); syncBands(); syncUI(); drawEQCurve();
+  } catch (e) {}
+}
+function undoStep() { if (!ui.undo.length) return; pushUndoInto(ui.redo); applySnap(ui.undo.pop()); toast('已撤销', 'ok'); }
+function redoStep() { if (!ui.redo.length) return; pushUndoInto(ui.undo); applySnap(ui.redo.pop()); toast('已重做', 'ok'); }
+
+/* ── 基础控件 ─────────────────────────────────────────────────────────── */
 function group(title) {
   var g = el('div', 'ss-group');
   if (title) g.appendChild(el('div', 'ss-group-h', title));
   return g;
 }
-// 一行：标签 + 控件 + 数值
 function row(label, ctrl, valEl) {
   var r = el('div', 'ss-row2');
   if (label) r.appendChild(el('label', 'ss-lab', label));
@@ -886,20 +996,21 @@ function row(label, ctrl, valEl) {
   if (valEl) r.appendChild(valEl);
   return r;
 }
-// 滑块（返回 {s,v,set,fmt}）
 function slider(min, max, step, val, onInput, fmt) {
   var s = el('input', 'ss-rng'); s.type = 'range'; s.min = min; s.max = max; s.step = step; s.value = val;
   var v = el('span', 'ss-val', '');
   var f = fmt || function (x) { return num(x); };
   v.textContent = f(val);
+  s.addEventListener('pointerdown', pushUndo);
   s.addEventListener('input', function () {
     var x = parseFloat(s.value); v.textContent = f(x); onInput(x);
+    syncUI(); saveState();
     s.classList.add('ss-flash'); setTimeout(function () { s.classList.remove('ss-flash'); }, 160);
   });
-  // 双击复位到默认值
+  s.addEventListener('change', saveState);
   s.addEventListener('dblclick', function () {
     var d = parseFloat(s.getAttribute('data-def'));
-    if (isFinite(d)) { s.value = d; v.textContent = f(d); onInput(d); toast('已复位'); }
+    if (isFinite(d)) { pushUndo(); s.value = d; v.textContent = f(d); onInput(d); syncUI(); saveStateNow(); toast('已复位'); }
   });
   s.setAttribute('data-def', val);
   return { s: s, v: v, wrap: row('', s, v), set: function (x) { s.value = x; v.textContent = f(x); }, fmt: f };
@@ -908,65 +1019,217 @@ function select(options, val, onChange) {
   var s = el('select', 'ss-sel');
   for (var i = 0; i < options.length; i++) { var o = el('option', null, options[i].label); o.value = options[i].value; s.appendChild(o); }
   s.value = val;
-  s.addEventListener('change', function () { onChange(s.value); });
+  s.addEventListener('change', function () { pushUndo(); onChange(s.value); syncUI(); saveState(); });
   return s;
 }
 function check(label, checked, onChange) {
   var w = el('label', 'ss-check');
   var c = el('input'); c.type = 'checkbox'; c.checked = !!checked;
-  c.addEventListener('change', function () { onChange(c.checked); });
+  c.addEventListener('change', function () { pushUndo(); onChange(c.checked); syncUI(); saveState(); });
   w.appendChild(c); w.appendChild(document.createTextNode(' ' + label));
   return { wrap: w, set: function (x) { c.checked = !!x; } };
 }
 
-// ---------------- 面板骨架 ----------------
+/* ── 面板骨架 ─────────────────────────────────────────────────────────── */
 function buildPanel() {
   var panel = el('div', 'ss-panel' + (state.open ? '' : ' ss-hidden'));
   panel.id = 'ss-panel';
 
   // 顶栏
   var top = el('div', 'ss-top');
-  var brand = el('div', 'ss-brand', '声境音效');
-  brand.appendChild(el('span', 'ss-brand-sub', 'SonicScape'));
+  var brand = el('div', 'ss-brand');
+  brand.appendChild(el('span', 'ss-brand-mark'));
+  brand.appendChild(document.createTextNode('声境音效'));
+  brand.appendChild(el('span', 'ss-brand-sub', 'SONICSCAPE'));
   top.appendChild(brand);
-  ui.status = el('div', 'ss-status', '');
-  top.appendChild(ui.status);
-  var acts = el('div', 'ss-acts');
+  top.appendChild(el('div', 'ss-div'));
+
   var pw = el('button', 'ss-btn ss-power', '');
+  pw.appendChild(el('span', 'ss-pip'));
+  pw.appendChild(el('span', null, ''));
   pw.title = '总开关 (Alt+Shift+S)';
   pw.addEventListener('click', function (e) { e.preventDefault(); toggleEnabled(); });
-  ui.pw = pw;
-  var ab = el('button', 'ss-btn', 'A/B'); ab.title = '原音对照';
-  ab.addEventListener('click', function (e) { e.preventDefault(); toggleAB(); });
-  var smart = el('button', 'ss-btn ss-smart', '智能');
-  smart.addEventListener('click', function (e) { e.preventDefault(); toggleSmart(!state.smart); });
-  var close = el('button', 'ss-btn ss-close', '×'); close.title = '关闭 (Esc)';
-  close.addEventListener('click', function (e) { e.preventDefault(); togglePanel(); });
-  acts.appendChild(pw); acts.appendChild(ab); acts.appendChild(smart); acts.appendChild(close);
+  ui.pw = pw; top.appendChild(pw);
+
+  var presetSel = el('select', 'ss-sel ss-preset-sel');
+  ['基础'].concat(GROUPS.filter(function (g) { return g !== '基础'; })).forEach(function (g) {
+    var og = el('optgroup'); og.label = g;
+    PRESETS.filter(function (x) { return x.group === g; }).forEach(function (x) {
+      var o = el('option', null, x.name); o.value = x.id; og.appendChild(o);
+    });
+    if (og.children.length) presetSel.appendChild(og);
+  });
+  presetSel.addEventListener('change', function () { pushUndo(); applyPreset(presetSel.value); });
+  ui.presetSel = presetSel; top.appendChild(presetSel);
+
+  var strengthWrap = el('div', 'ss-top-strength');
+  strengthWrap.appendChild(el('label', 'ss-lab', '强度'));
+  var st = el('input', 'ss-rng'); st.type = 'range'; st.min = 0; st.max = 100; st.step = 1; st.value = state.intensity;
+  var stv = el('span', 'ss-val', state.intensity + '%');
+  st.addEventListener('pointerdown', pushUndo);
+  st.addEventListener('input', function () {
+    state.intensity = parseFloat(st.value); stv.textContent = st.value + '%';
+    applyEQ(); applyKnobs(); applyExcite(); ui.eqDirty = true; drawEQCurve(); saveState();
+  });
+  st.addEventListener('change', syncUI);
+  strengthWrap.appendChild(st); strengthWrap.appendChild(stv);
+  ui.strength = st; ui.strengthV = stv; top.appendChild(strengthWrap);
+
+  var meter = el('div', 'ss-top-meter');
+  meter.appendChild(el('span', 'ss-lab', 'OUT'));
+  var mbar = el('div', 'ss-meter'); var mfill = el('div', 'ss-meter-bar'); mbar.appendChild(mfill);
+  meter.appendChild(mbar); ui.meterBar = mfill; top.appendChild(meter);
+  top.appendChild(el('div', 'ss-div'));
+  ui.status = el('div', 'ss-status', ''); top.appendChild(ui.status);
+
+  var acts = el('div', 'ss-acts');
+  function actBtn(txt, title, fn, cls) {
+    var b = el('button', 'ss-btn ss-btn-sm' + (cls ? ' ' + cls : ''), txt); b.title = title;
+    b.addEventListener('click', function (e) { e.preventDefault(); fn(); });
+    acts.appendChild(b); return b;
+  }
+  actBtn('↶', '撤销', undoStep, 'ss-btn-icon');
+  actBtn('↷', '重做', redoStep, 'ss-btn-icon');
+  actBtn('A/B', '原音对照', toggleAB);
+  actBtn('智能', '智能分析当前曲目', function () { toggleSmart(!state.smart); }, 'ss-smart');
+  actBtn('×', '关闭 (Esc)', togglePanel, 'ss-close');
   top.appendChild(acts);
   panel.appendChild(top);
 
-  // 主体两栏
+  // 主体
   var body = el('div', 'ss-body');
-  var side = el('div', 'ss-side'); ui.side = side;
   var main = el('div', 'ss-main'); ui.main = main;
+  var side = el('div', 'ss-side'); ui.side = side;
 
-  // 右栏：旋钮 + 强度
-  var hero = el('div', 'ss-hero');
-  ui.hero = hero; main.appendChild(hero);
+  // EQ 主区
+  var eqWrap = el('div', 'ss-eqwrap');
+  var eqHead = el('div', 'ss-eqhead');
+  eqHead.appendChild(el('span', 'ss-lane-t', '均衡 EQ'));
+  var eqMeta = el('div', 'ss-eqmeta', '20 Hz — 20 kHz · ±15 dB'); ui.eqMeta = eqMeta;
+  eqHead.appendChild(eqMeta);
+  var eqActions = el('div', 'ss-eqacts');
+  var flat = el('button', 'ss-btn ss-btn-sm', '全部归零');
+  flat.addEventListener('click', function (e) {
+    e.preventDefault(); pushUndo();
+    state.modules.eq = { bands: defaultBands() };
+    syncBands(); renderSimple(); applyEQ(); updateUI(); drawEQCurve(); saveStateNow();
+    toast('EQ 已归零', 'ok');
+  });
+  eqActions.appendChild(flat); eqHead.appendChild(eqActions);
+  eqWrap.appendChild(eqHead);
 
-  // 频谱
-  var viz = el('div', 'ss-viz');
-  ui.canvas = el('canvas', 'ss-spectrum'); ui.canvas.width = 1040; ui.canvas.height = 96;
-  viz.appendChild(ui.canvas); ui.cctx = ui.canvas.getContext('2d');
-  var meter = el('div', 'ss-meter'); var bar = el('div', 'ss-meter-bar'); meter.appendChild(bar);
-  viz.appendChild(meter); ui.meterBar = bar;
-  main.appendChild(viz);
+  // 矢量 SVG 曲线（viewBox 跟随容器尺寸，任何缩放下线宽和文字都锐利）
+  var frame = el('div', 'ss-eqframe');
+  var NS = 'http://www.w3.org/2000/svg';
+  var svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', 'ss-eqcurve'); svg.setAttribute('preserveAspectRatio', 'none');
+  frame.appendChild(svg);
+  eqWrap.appendChild(frame);
+  ui.eqCanvas = svg;
+  ui.svg = svg;
+  ui.svgNS = NS;
+  ui.canvas = svg; ui.cctx = null;
+  function svgEl(name, attrs) { var n = document.createElementNS(NS, name); for (var k in attrs) n.setAttribute(k, attrs[k]); return n; }
+  ui.svgEl = svgEl;
+  ui.svgGrid = svgEl('g', {}); ui.svgSpectrum = svgEl('g', {}); ui.svgSel = svgEl('g', {});
+  ui.svgCurve = svgEl('path', { fill: 'none', stroke: '#4fd1c5', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+  ui.svgDots = svgEl('g', {});
+  svg.appendChild(ui.svgSpectrum); svg.appendChild(ui.svgGrid);
+  svg.appendChild(ui.svgSel); svg.appendChild(ui.svgCurve); svg.appendChild(ui.svgDots);
+  // SVG 尺寸跟随 CSS，viewBox 用真实 CSS 像素
+  function fitEQCanvas() {
+    var r = svg.getBoundingClientRect();
+    var w = Math.max(100, Math.round(r.width)), h = Math.max(80, Math.round(r.height));
+    if (svg.getAttribute('viewBox') !== '0 0 ' + w + ' ' + h) {
+      svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+      ui.eqDirty = true; drawEQCurve();
+    }
+  }
+  ui.fitEQCanvas = fitEQCanvas;
+  if (window.ResizeObserver) new ResizeObserver(fitEQCanvas).observe(svg);
+  window.addEventListener('resize', fitEQCanvas);
+  setTimeout(fitEQCanvas, 60); setTimeout(fitEQCanvas, 300);
+  bindEQDrag();
 
-  // 高级标签
-  var adv = el('div', 'ss-advanced'); ui.advanced = adv; main.appendChild(adv);
+  // 10 段竖推子
+  var bandsBar = el('div', 'ss-bands'); eqWrap.appendChild(bandsBar); ui.bandsBox = bandsBar;
+  ui.bandCtl = [];
+  state.modules.eq.bands.forEach(function (b0, i) {
+    function band() {
+      var bands = state.modules.eq && state.modules.eq.bands;
+      if (!bands || !bands[i]) { state.modules.eq = { bands: defaultBands() }; bands = state.modules.eq.bands; }
+      return bands[i];
+    }
+    var col = el('div', 'ss-band'); col.setAttribute('data-idx', i);
+    col.appendChild(el('div', 'ss-band-n', 'B' + (i + 1)));
+    var dot = el('button', 'ss-band-dot'); dot.title = '单击旁路/启用该段';
+    dot.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      pushUndo(); band().bypass = !band().bypass; applyEQ(); syncBands(); drawEQCurve(); saveStateNow();
+      toast(band().bypass ? ('B' + (i+1) + ' 已旁路') : ('B' + (i+1) + ' 已启用'), 'ok');
+    });
+    var hz = el('div', 'ss-band-hz', fmtHz(b0.freq));
+    var hzInp = el('input', 'ss-band-hzi'); hzInp.type = 'text'; hzInp.value = Math.round(b0.freq); hzInp.style.display = 'none';
+    hzInp.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { var v = Math.max(20, Math.min(20000, parseFloat(hzInp.value) || b0.freq)); pushUndo(); band().freq = v; hz.textContent = fmtHz(v); applyEQ(); syncUI(); saveStateNow(); hzInp.blur(); }
+      if (e.key === 'Escape') hzInp.blur();
+    });
+    hz.addEventListener('dblclick', function () { hz.style.display = 'none'; hzInp.style.display = 'block'; hzInp.focus(); hzInp.select(); });
+    hzInp.addEventListener('blur', function () { hzInp.style.display = 'none'; hz.style.display = 'block'; });
+    var sliderWrap = el('div', 'ss-band-v');
+    var gs = el('input', 'ss-rng ss-band-rng'); gs.type = 'range'; gs.min = -15; gs.max = 15; gs.step = 0.1; gs.value = b0.gain;
+    gs.setAttribute('data-def', 0);
+    gs.addEventListener('pointerdown', function () { selectBand(i); pushUndo(); });
+    gs.addEventListener('input', function () {
+      var b = band(); b.gain = parseFloat(gs.value); gv.textContent = fmtDb(b.gain) + 'dB';
+      if (ui.selBand === i && ui.bb) ui.bb.gain.set(b.gain);
+      applyEQ(); ui.eqDirty = true;
+    });
+    gs.addEventListener('change', saveState);
+    gs.addEventListener('dblclick', function () { pushUndo(); band().gain = 0; gs.value = 0; gv.textContent = '0.0dB'; applyEQ(); saveStateNow(); });
+    sliderWrap.appendChild(gs);
+    var gv = el('div', 'ss-band-vl', fmtDb(b0.gain) + 'dB');
+    var qv = el('div', 'ss-band-q', 'Q ' + num(b0.q, 1));
+    col.appendChild(dot); col.appendChild(hz); col.appendChild(hzInp);
+    col.appendChild(sliderWrap); col.appendChild(gv); col.appendChild(qv);
+    col.addEventListener('click', function (e) { if (e.target !== dot && e.target !== hzInp) selectBand(i); });
+    bandsBar.appendChild(col);
+    ui.bandCtl.push({ col: col, gain: gs, gv: gv, hz: hz, hzInp: hzInp, qv: qv, dot: dot, idx: i });
+  });
+  main.appendChild(eqWrap);
+
+  // 选中频段控制条
+  var bandBar = el('div', 'ss-bandbar'); ui.bandBar = bandBar;
+  ui.bbTitle = el('span', 'ss-bandbar-t', 'B1'); bandBar.appendChild(ui.bbTitle);
+  function syncBandFromBar() {
+    var b = curBand(), c = ui.bandCtl[ui.selBand];
+    if (c) {
+      c.gain.value = b.gain; c.gv.textContent = fmtDb(b.gain) + 'dB';
+      c.hz.textContent = fmtHz(b.freq); c.hzInp.value = Math.round(b.freq);
+      c.qv.textContent = 'Q ' + num(b.q, 1);
+      c.col.classList.toggle('ss-bypass', !!b.bypass);
+    }
+    ui.eqDirty = true; drawEQCurve();
+  }
+  var bbType = select([
+    { value: 'peaking', label: '峰值' }, { value: 'lowshelf', label: '低架' }, { value: 'highshelf', label: '高架' },
+    { value: 'lowpass', label: '低通' }, { value: 'highpass', label: '高通' }
+  ], 'peaking', function (v) { curBand().type = v; syncBandFromBar(); applyEQ(); });
+  ui.bbType = bbType; bandBar.appendChild(bbType);
+  var bbFreq = slider(20, 20000, 1, 1000, function (v) { curBand().freq = v; syncBandFromBar(); applyEQ(); }, function (x) { return fmtHz(x); });
+  var bbGain = slider(-15, 15, 0.5, 0, function (v) { curBand().gain = v; syncBandFromBar(); applyEQ(); }, function (x) { return fmtDb(x) + 'dB'; });
+  var bbQ = slider(0.1, 10, 0.1, 1, function (v) { curBand().q = v; syncBandFromBar(); applyEQ(); }, function (x) { return num(x, 1); });
+  [['频率', bbFreq], ['增益', bbGain], ['Q', bbQ]].forEach(function (x) {
+    var w = el('div', 'ss-bandbar-c'); w.appendChild(el('span', 'ss-bandbar-l', x[0])); w.appendChild(x[1].s); w.appendChild(x[1].v);
+    bandBar.appendChild(w);
+  });
+  ui.bb = { type: bbType, freq: bbFreq, gain: bbGain, q: bbQ };
+  main.appendChild(bandBar);
+
+  // 右栏：纯标签页，预设库归入「预设库」标签，顶栏下拉随时切换
+  var adv = el('div', 'ss-advanced'); ui.advanced = adv; side.appendChild(adv);
   var tabs = el('div', 'ss-tabs');
-  [['eq', '均衡'], ['dyn', '动态'], ['space', '混响'], ['stereo', '声场'], ['io', '输入输出'], ['lib', '预设库']].forEach(function (t) {
+  [['hero', '快捷'], ['dyn', '动态'], ['space', '混响'], ['stereo', '声场'], ['io', '输入输出'], ['lib', '预设库']].forEach(function (t) {
     var b = el('button', 'ss-tab', t[1]); b.setAttribute('data-tab', t[0]);
     b.addEventListener('click', function (e) { e.preventDefault(); switchTab(t[0]); });
     tabs.appendChild(b);
@@ -974,12 +1237,25 @@ function buildPanel() {
   adv.appendChild(tabs);
   var pages = el('div', 'ss-pages'); ui.pages = pages; adv.appendChild(pages);
 
-  body.appendChild(side); body.appendChild(main);
+  body.appendChild(main); body.appendChild(side);
   panel.appendChild(body);
   ui.diag = el('div', 'ss-foot', ''); panel.appendChild(ui.diag);
   return panel;
 }
 
+function curBand() {
+  var bands = state.modules.eq && state.modules.eq.bands;
+  if (!bands || !Array.isArray(bands) || bands.length !== 10) { state.modules.eq = { bands: defaultBands() }; bands = state.modules.eq.bands; }
+  return bands[ui.selBand || 0];
+}
+function selectBand(i) {
+  ui.selBand = Math.max(0, Math.min(9, i | 0));
+  var b = curBand();
+  for (var j = 0; j < ui.bandCtl.length; j++) ui.bandCtl[j].col.classList.toggle('ss-sel-band', j === ui.selBand);
+  if (ui.bbTitle) ui.bbTitle.textContent = 'B' + (ui.selBand + 1);
+  if (ui.bb) { ui.bb.type.value = b.type || 'peaking'; ui.bb.freq.set(b.freq); ui.bb.gain.set(b.gain); ui.bb.q.set(b.q); }
+  ui.eqDirty = true; drawEQCurve();
+}
 function switchTab(k) {
   ui.tab = k; state.tab = k; saveState();
   var tabs = ui.panel.querySelectorAll('.ss-tab');
@@ -990,90 +1266,184 @@ function switchTab(k) {
 }
 function page(parent, key) { var p = el('div', 'ss-page'); p.setAttribute('data-page', key); p.style.display = 'none'; parent.appendChild(p); return p; }
 
-// 控件回读：切预设/导入后把界面数值刷成 state 里的真实值
 function bindCtl(getFn, setFn) { ui.binds.push({ g: getFn, s: setFn }); return setFn; }
-function syncCtrls() {
-  for (var i = 0; i < ui.binds.length; i++) {
-    try { var b = ui.binds[i]; b.s(b.g()); } catch (e) {}
+function syncUI() {
+  if (ui.syncing) return;
+  ui.syncing = true;
+  try {
+    for (var i = 0; i < ui.binds.length; i++) { try { var b = ui.binds[i]; b.s(b.g()); } catch (e) {} }
+    if (ui.presetSel) ui.presetSel.value = state.preset;
+    if (ui.strength) { ui.strength.value = state.intensity; if (ui.strengthV) ui.strengthV.textContent = state.intensity + '%'; }
+    if (ui.bb) selectBand(ui.selBand);
+    renderSimple();
+    refreshPresetList();
+    if (ui.status) {
+      var nm = state.preset === 'smart' ? '智能调音' : (state.preset.indexOf('user:') === 0 ? state.preset.slice(5) : (state.preset === 'imported' ? '导入配置' : findPreset(state.preset).name));
+      ui.status.textContent = (state.enabled ? '● 开启' : '○ 已关闭 · 调参自动开启') + ' · ' + nm + ' · 强度 ' + state.intensity + '%' + (state.smart ? ' · 智能' : '') + (state.ab ? ' · B' : '');
+    }
+    if (ui.pw) {
+      ui.pw.textContent = '';
+      ui.pw.appendChild(el('span', 'ss-pip'));
+      ui.pw.appendChild(document.createTextNode(state.enabled ? ' 已启用' : ' 已停用'));
+      ui.pw.classList.toggle('ss-on', state.enabled); ui.pw.classList.toggle('ss-off', !state.enabled);
+    }
+    if (ui.btn) ui.btn.classList.toggle('ss-on', state.enabled);
+  } finally { ui.syncing = false; }
+}
+function syncCtrls() { syncUI(); }
+
+/* ── 矢量 EQ 曲线 ─────────────────────────────────────────────────────── */
+function drawEQCurve() {
+  if (!ui.svg || !ui.svgCurve) return;
+  if (!state.modules.eq || !Array.isArray(state.modules.eq.bands)) state.modules.eq = { bands: defaultBands() };
+  var vb = (ui.svg.getAttribute('viewBox') || '0 0 800 300').split(' ').map(Number);
+  var W = vb[2], H = vb[3], mid = H / 2, amp = H / 2 - 14;
+  var S = ui.svgNS, mk = ui.svgEl;
+  if (ui.fitEQCanvas) ui.fitEQCanvas();
+  // 频谱背景
+  ui.svgSpectrum.innerHTML = '';
+  var spec = typeof readSpectrum === 'function' ? readSpectrum() : null;
+  if (spec) {
+    var sr = (ctx && ctx.sampleRate) || 44100, n = spec.length;
+    for (var sx = 0; sx < W; sx += 3) {
+      var f0 = 20 * Math.pow(1000, sx / W);
+      var idx = Math.min(n - 1, Math.max(0, Math.round(f0 / (sr / 2) * n)));
+      var db = spec[idx];
+      if (db > -100) {
+        var sh = Math.max(0, Math.min(1, (db + 100) / 100)) * H * 0.72;
+        ui.svgSpectrum.appendChild(mk('rect', { x: sx, y: H - sh, width: 2, height: sh, fill: 'rgba(79,209,197,.13)' }));
+      }
+    }
   }
-}
-
-
-// ---------------- 左栏：预设库 ----------------
-function buildPresetSide(side) {
-  side.innerHTML = '';
-  GROUPS.forEach(function (g) {
-    var items = PRESETS.filter(function (x) { return x.group === g; });
-    if (!items.length) return;
-    side.appendChild(el('div', 'ss-group-h', g));
-    var grid = el('div', 'ss-sgrid');
-    items.forEach(function (it) {
-      var b = el('button', 'ss-item', it.name); b.setAttribute('data-id', it.id);
-      b.addEventListener('click', function (e) { e.preventDefault(); applyPreset(it.id); });
-      grid.appendChild(b);
-    });
-    side.appendChild(grid);
+  // 网格与文字
+  ui.svgGrid.innerHTML = '';
+  // 先算自适应量程，再画网格
+  var bandsPre = state.modules.eq.bands, kPre = Math.max(0, Math.min(100, state.intensity)) / 100;
+  var fsPre = (ctx && ctx.sampleRate) || 44100;
+  var coefsPre = bandsPre.map(function (b, i) {
+    return eqCoefs({ type: b.type, freq: b.freq || EQ_FREQS[i], gain: b.bypass ? 0 : (b.gain || 0) * kPre, q: b.q || 1 }, fsPre);
   });
-  side.appendChild(el('div', 'ss-group-h', '我的预设'));
-  var ug = el('div', 'ss-sgrid'); ug.id = 'ss-user-grid'; side.appendChild(ug);
-  var sr = el('div', 'ss-row2 ss-save');
-  var nameInp = el('input', 'ss-txt'); nameInp.placeholder = '预设名'; nameInp.id = 'ss-preset-name';
-  var saveBtn = el('button', 'ss-btn ss-btn-sm', '保存当前');
-  saveBtn.addEventListener('click', function (e) { e.preventDefault(); saveUserPreset(nameInp.value); });
-  sr.appendChild(nameInp); sr.appendChild(saveBtn); side.appendChild(sr);
-  renderUserPresets();
+  var pPos = 0, pNeg = 0;
+  for (var gx = 0; gx <= W; gx += 8) {
+    var gf = 20 * Math.pow(1000, gx / W), gv = knobDbAt(gf);
+    for (var gi = 0; gi < coefsPre.length; gi++) gv += coefMagDb(coefsPre[gi], gf, fsPre);
+    if (gv > pPos) pPos = gv;
+    if (gv < pNeg) pNeg = gv;
+  }
+  var axisMax = Math.max(12, Math.ceil(Math.max(pPos, -pNeg) / 12) * 12);
+  var autoScale = axisMax > 12;
+  if (ui.eqMeta) ui.eqMeta.textContent = '20 Hz — 20 kHz · ±' + axisMax + ' dB' + (autoScale ? ' · 自动量程' : '');
+  [-axisMax, -axisMax / 2, 0, axisMax / 2, axisMax].forEach(function (g) {
+    var gy = mid - g / axisMax * amp;
+    ui.svgGrid.appendChild(mk('line', { x1: 0, y1: gy, x2: W, y2: gy, stroke: g === 0 ? 'rgba(124,146,152,.30)' : 'rgba(124,146,152,.12)', 'stroke-width': 1 }));
+    var t = mk('text', { x: 8, y: gy - 4, fill: 'rgba(124,146,152,.8)', 'font-size': 10 });
+    t.textContent = (g > 0 ? '+' : '') + g + ' dB';
+    ui.svgGrid.appendChild(t);
+  });
+  [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].forEach(function (f) {
+    var gx = Math.log(f / 20) / Math.log(1000) * W;
+    ui.svgGrid.appendChild(mk('line', { x1: gx, y1: 0, x2: gx, y2: H, stroke: 'rgba(124,146,152,.10)', 'stroke-width': 1 }));
+    var t = mk('text', { x: gx + 4, y: H - 6, fill: 'rgba(124,146,152,.75)', 'font-size': 10 });
+    t.textContent = fmtHz(f);
+    ui.svgGrid.appendChild(t);
+  });
+  var bands = bandsPre, k = kPre, fs = fsPre, coefs = coefsPre;
+  function bandDb(i, f) { return coefs[i] ? coefMagDb(coefs[i], f, fs) : 0; }
+  function totalDb(f) {
+    var sum = knobDbAt(f);
+    for (var i = 0; i < coefs.length; i++) sum += bandDb(i, f);
+    return Math.max(-axisMax, Math.min(axisMax, sum));
+  }
+  ui.eqTotalDb = totalDb;
+  ui.eqAxisMax = axisMax;
+  // 选中单段虚线
+  ui.svgSel.innerHTML = '';
+  var sel = ui.selBand || 0;
+  if (bands[sel] && !bands[sel].bypass) {
+    var dSel = '';
+    for (var x0 = 0; x0 <= W; x0 += 4) {
+      var f0 = 20 * Math.pow(1000, x0 / W), y0 = mid - Math.max(-16, Math.min(16, bandDb(sel, f0))) / 15 * amp;
+      var yv = Math.max(-axisMax, Math.min(axisMax, bandDb(sel, f0)));
+      var y0 = mid - yv / axisMax * amp;
+      dSel += (x0 === 0 ? 'M' : 'L') + x0.toFixed(1) + ' ' + y0.toFixed(1) + ' ';
+    }
+    ui.svgSel.appendChild(mk('path', { d: dSel, fill: 'none', stroke: 'rgba(34,211,238,.55)', 'stroke-width': 1.5, 'stroke-dasharray': '4 4' }));
+  }
+  // 总曲线
+  var d = '';
+  for (var x = 0; x <= W; x += 2) {
+    var f = 20 * Math.pow(1000, x / W), y = mid - totalDb(f) / axisMax * amp;
+    d += (x === 0 ? 'M' : 'L') + x.toFixed(1) + ' ' + y.toFixed(1) + ' ';
+  }
+  ui.svgCurve.setAttribute('d', d);
+  ui.svgCurve.setAttribute('stroke', state.enabled ? '#4fd1c5' : '#7c9298');
+  ui.svgCurve.setAttribute('stroke-width', '2');
+  // 圆点
+  ui.svgDots.innerHTML = '';
+  for (var j = 0; j < bands.length; j++) {
+    var b = bands[j], bf = Math.max(20, Math.min(20000, b.freq || EQ_FREQS[j]));
+    var px = Math.log(bf / 20) / Math.log(1000) * W, py = mid - totalDb(bf) / axisMax * amp;
+    var isSel = j === sel, byp = !!b.bypass;
+    if (isSel) ui.svgDots.appendChild(mk('circle', { cx: px, cy: py, r: 10, fill: 'rgba(79,209,197,.16)' }));
+    ui.svgDots.appendChild(mk('circle', {
+      cx: px, cy: py, r: isSel ? 6 : 4.5,
+      fill: byp ? '#f28080' : '#131b20',
+      stroke: byp ? '#f28080' : (isSel ? '#7be3d8' : '#4fd1c5'),
+      'stroke-width': isSel ? 2 : 1.8
+    }));
+  }
+  ui.eqDirty = false;
 }
 
-// ---------------- 右栏：旋钮 + 强度 ----------------
-// 旋钮数值直接显示实际增益，0-100 太抽象
+
+// ---------------- 快捷旋钮 ----------------
 function knobText(k, v) {
-  if (k === 'bass') return '+' + Math.round(clamp(v, 0, 100) / 100 * 15);
-  if (k === 'air') return '+' + Math.round(clamp(v, 0, 100) / 100 * 18);
-  return String(Math.round(v));
+  if (k === 'bass') return '+' + Math.round(clamp(v, 0, 100) / 100 * 15) + 'dB';
+  if (k === 'air') return '+' + Math.round(clamp(v, 0, 100) / 100 * 18) + 'dB';
+  if (k === 'space') return (v > 50 ? '+' : '') + Math.round((v - 50) / 50 * 100) + '%';
+  return Math.round(v / 100 * 120) + '%';
+}
+function knobSub(k, v) {
+  if (k === 'bass') return '88Hz 低架 + 动态';
+  if (k === 'air') return '6.5k 高架 + 2.8k 轮廓';
+  if (k === 'space') return '立体声宽度';
+  return '卷积混响湿度';
 }
 function buildHero(hero) {
   hero.innerHTML = '';
   var knobs = el('div', 'ss-knobs');
+  var kv0 = knobsFromModules();
   [['bass', '低音'], ['air', '亮度'], ['space', '声场'], ['reverb', '混响']].forEach(function (p) {
     var k = p[0], label = p[1];
-    var box = el('div', 'ss-knob');
-    var start = k === 'space' ? 50 : 0;
+    var box = el('div', 'ss-knob'); box.setAttribute('data-knob-box', k);
+    var top = el('div', 'ss-knob-top');
+    var start = kv0[k];
     var val = el('div', 'ss-knob-v', knobText(k, start));
-    box.appendChild(val);
+    top.appendChild(el('span', 'ss-knob-l', label)); top.appendChild(val);
+    box.appendChild(top);
     var rng = el('input', 'ss-knob-r'); rng.type = 'range'; rng.min = 0; rng.max = 100; rng.step = 1;
     rng.setAttribute('data-knob', k);
     rng.setAttribute('data-def', k === 'space' ? 50 : 0);
     rng.value = start;
-    rng.title = k === 'bass' ? '88Hz 低架最多 +15dB，再按音乐低频动态补最多 +12dB'
-      : k === 'air' ? '6.5kHz 高架最多 +18dB，加 2.8kHz 轮廓 +8dB'
-      : k === 'space' ? '立体声宽度，50 为原始'
-      : '混响湿度';
-    rng.addEventListener('input', function () {
-      setKnob(k, parseFloat(rng.value)); val.textContent = knobText(k, rng.value);
-    });
+    rng.addEventListener('pointerdown', pushUndo);
+    rng.addEventListener('input', function () { setKnob(k, parseFloat(rng.value)); syncUI(); });
     rng.addEventListener('dblclick', function () {
       var d = parseInt(rng.getAttribute('data-def'), 10);
-      rng.value = d; setKnob(k, d); val.textContent = knobText(k, d); toast(label + ' 已复位');
+      pushUndo(); rng.value = d; setKnob(k, d); syncUI(); saveStateNow(); toast(label + ' 已复位');
     });
     box.appendChild(rng);
-    box.appendChild(el('div', 'ss-knob-l', label));
+    box.appendChild(el('div', 'ss-knob-sub', knobSub(k, start)));
     knobs.appendChild(box);
   });
   hero.appendChild(knobs);
-  ui.knobs = knobs;
-
   var sr = el('div', 'ss-row2 ss-strength');
-  sr.appendChild(el('label', 'ss-lab', '强度'));
-  var s = el('input', 'ss-rng'); s.type = 'range'; s.min = 0; s.max = 100; s.step = 1; s.value = state.intensity;
-  var sv = el('span', 'ss-val', state.intensity + '%');
-  s.addEventListener('input', function () {
-    state.intensity = parseFloat(s.value); sv.textContent = s.value + '%';
-    saveState(); applyEQ(); applyKnobs(); applyExcite(); ui.eqDirty = true;
+  sr.appendChild(el('label', 'ss-lab', '智能响度'));
+  var lc = check('自动匹配 -14 LUFS', state.modules.input.autoLoud, function (v) {
+    state.modules.input.autoLoud = v; if (!v) { state.modules.input.autoGainDb = 0; autoDb = 0; } applyInput();
   });
-  sr.appendChild(s); sr.appendChild(sv);
+  sr.appendChild(lc.wrap);
   hero.appendChild(sr);
-  ui.strength = s; ui.strengthV = sv;
-  bindCtl(function () { return state.intensity; }, function (x) { s.value = x; sv.textContent = Math.round(x) + '%'; });
+  bindCtl(function () { return !!state.modules.input.autoLoud; }, lc.set);
   renderSimple();
 }
 
@@ -1088,7 +1458,7 @@ function setKnob(k, v) {
     if (v <= 2) m.reverb.ir = 'none';
     else if (m.reverb.ir === 'none') m.reverb.ir = 'room';
   }
-  saveState(); applyAll();
+  saveStateNow(); applyAll(); syncUI();
 }
 function knobsFromModules() {
   var m = state.modules, kn = state.knobs || {};
@@ -1100,78 +1470,78 @@ function knobsFromModules() {
   };
 }
 function renderSimple() {
-  if (!ui.knobs) return;
   var kv = knobsFromModules();
-  var rs = ui.knobs.querySelectorAll('.ss-knob-r');
-  for (var i = 0; i < rs.length; i++) {
-    var k = rs[i].getAttribute('data-knob');
-    rs[i].value = kv[k];
-    var v = rs[i].parentNode.querySelector('.ss-knob-v');
+  var boxes = document.querySelectorAll('[data-knob-box]');
+  for (var i = 0; i < boxes.length; i++) {
+    var k = boxes[i].getAttribute('data-knob-box');
+    var r = boxes[i].querySelector('.ss-knob-r');
+    if (r) r.value = kv[k];
+    var v = boxes[i].querySelector('.ss-knob-v');
     if (v) v.textContent = knobText(k, kv[k]);
+    var sub = boxes[i].querySelector('.ss-knob-sub');
+    if (sub) sub.textContent = knobSub(k, kv[k]);
   }
 }
 
-// ---------------- 均衡 ----------------
-function buildEQPage(p) {
-  p.appendChild(el('p', 'ss-hint', '拖动曲线上的圆点调频率/增益，下方逐段微调。双击数值复位。'));
-  ui.eqCanvas = el('canvas', 'ss-eqcurve'); ui.eqCanvas.width = 1040; ui.eqCanvas.height = 150;
-  p.appendChild(ui.eqCanvas); ui.eqc = ui.eqCanvas.getContext('2d');
-  bindEQDrag();
-  var box = el('div', 'ss-bands'); p.appendChild(box); ui.bandsBox = box;
-  // 只建一次，后续只更新数值；回调按索引实时读 state，切预设后依然有效
-  ui.bandCtl = [];
-  state.modules.eq.bands.forEach(function (b0, i) {
-    function band() {
-      var bands = state.modules.eq && state.modules.eq.bands;
-      if (!bands || !bands[i]) { state.modules.eq = { bands: defaultBands() }; bands = state.modules.eq.bands; }
-      return bands[i];
-    }
-    var line = el('div', 'ss-band');
-    var name = el('span', 'ss-band-n', EQ_FREQS[i] >= 1000 ? (EQ_FREQS[i] / 1000) + 'k' : EQ_FREQS[i]);
-    var gs = el('input', 'ss-rng'); gs.type = 'range'; gs.min = -15; gs.max = 15; gs.step = 0.5; gs.value = b0.gain;
-    var gv = el('span', 'ss-val', num(b0.gain, 1) + 'dB');
-    gs.addEventListener('input', function () {
-      var b = band(); b.gain = parseFloat(gs.value); gv.textContent = num(b.gain, 1) + 'dB';
-      applyEQ(); ui.eqDirty = true;
-    });
-    gs.addEventListener('dblclick', function () { band().gain = 0; gs.value = 0; gv.textContent = '0.0dB'; applyEQ(); ui.eqDirty = true; });
-    var more = el('button', 'ss-band-more', '⋯'); more.title = '类型/频率/Q';
-    var detail = el('div', 'ss-band-detail'); detail.style.display = 'none';
-    var typeSel = select([
-      { value: 'peaking', label: '峰值' }, { value: 'lowshelf', label: '低架' }, { value: 'highshelf', label: '高架' },
-      { value: 'lowpass', label: '低通' }, { value: 'highpass', label: '高通' }
-    ], b0.type, function (v) { band().type = v; applyEQ(); ui.eqDirty = true; });
-    var fSl = slider(20, 20000, 1, b0.freq, function (v) { band().freq = v; applyEQ(); ui.eqDirty = true; },
-      function (x) { return x >= 1000 ? (x / 1000).toFixed(1) + 'k' : Math.round(x); });
-    var qSl = slider(0.1, 10, 0.1, b0.q, function (v) { band().q = v; applyEQ(); ui.eqDirty = true; }, function (x) { return num(x, 1); });
-    detail.appendChild(row('类型', typeSel));
-    detail.appendChild(row('频率', fSl.s, fSl.v));
-    detail.appendChild(row('Q', qSl.s, qSl.v));
-    more.addEventListener('click', function (e) {
-      e.preventDefault(); var open = detail.style.display !== 'block';
-      detail.style.display = open ? 'block' : 'none'; more.classList.toggle('ss-on', open);
-    });
-    line.appendChild(name); line.appendChild(gs); line.appendChild(gv); line.appendChild(more);
-    box.appendChild(line); box.appendChild(detail);
-    ui.bandCtl.push({ gain: gs, gv: gv, typeSel: typeSel, freq: fSl, q: qSl, idx: i });
-  });
-  var flat = el('button', 'ss-btn', '全部归零');
-  flat.addEventListener('click', function (e) {
-    e.preventDefault();
-    state.modules.eq = { bands: defaultBands() };
-    syncBands(); applyEQ(); ui.eqDirty = true; toast('EQ 已归零', 'ok');
-  });
-  p.appendChild(flat);
+// ---------------- 预设库（可搜索，紧凑列表） ----------------
+function buildPresetSide(side) {
+  var g = group('全部预设');
+  var search = el('input', 'ss-txt ss-preset-search'); search.placeholder = '搜索 31 个预设…';
+  search.addEventListener('input', function () { ui.presetFilter = search.value.trim().toLowerCase(); refreshPresetList(); });
+  g.appendChild(search);
+  var grid = el('div', 'ss-pgrid'); grid.id = 'ss-preset-grid'; g.appendChild(grid);
+  side.appendChild(g);
+
+  var g2 = group('我的预设');
+  var ug = el('div', 'ss-pgrid'); ug.id = 'ss-user-grid'; g2.appendChild(ug);
+  var sr = el('div', 'ss-user-row');
+  var nameInp = el('input', 'ss-txt'); nameInp.placeholder = '预设名'; nameInp.id = 'ss-preset-name';
+  var saveBtn = el('button', 'ss-btn ss-btn-sm', '保存');
+  saveBtn.addEventListener('click', function (e) { e.preventDefault(); saveUserPreset(nameInp.value); });
+  sr.appendChild(nameInp); sr.appendChild(saveBtn); g2.appendChild(sr);
+  side.appendChild(g2);
+  refreshPresetList();
 }
-// 把 state 里的 EQ 值刷到已建好的控件上（不重建 DOM）
+function refreshPresetList() {
+  var grid = document.getElementById('ss-preset-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  var q = ui.presetFilter || '';
+  PRESETS.forEach(function (it) {
+    if (q && (it.name + ' ' + it.group).toLowerCase().indexOf(q) < 0) return;
+    var b = el('button', 'ss-item' + (state.preset === it.id ? ' ss-on' : ''), it.name);
+    b.setAttribute('data-id', it.id); b.title = it.group + ' · ' + it.name;
+    b.addEventListener('click', function (e) { e.preventDefault(); pushUndo(); applyPreset(it.id); });
+    grid.appendChild(b);
+  });
+  if (!grid.children.length) grid.appendChild(el('div', 'ss-hint', '没有匹配的预设'));
+  renderUserPresets();
+}
+function renderUserPresets() {
+  var ug = document.getElementById('ss-user-grid');
+  if (!ug) return;
+  ug.innerHTML = '';
+  Object.keys(USER_PRESETS).forEach(function (name) {
+    var r = el('div', 'ss-user-row');
+    var b = el('button', 'ss-item', name);
+    b.addEventListener('click', function (e) { e.preventDefault(); pushUndo(); applyUserPreset(name); });
+    var d = el('button', 'ss-del', '×'); d.title = '删除';
+    d.addEventListener('click', function (e) { e.preventDefault(); deleteUserPreset(name); });
+    r.appendChild(b); r.appendChild(d); ug.appendChild(r);
+  });
+}
+
+// ---------------- 把 state 里的 EQ 值刷到控件上 ----------------
 function syncBands() {
   for (var i = 0; i < ui.bandCtl.length; i++) {
     var c = ui.bandCtl[i], b = state.modules.eq.bands[i];
     if (!b) continue;
-    c.gain.value = b.gain; c.gv.textContent = num(b.gain, 1) + 'dB';
-    c.typeSel.value = b.type || 'peaking';
-    c.freq.set(b.freq); c.q.set(b.q);
+    c.gain.value = b.gain; c.gv.textContent = fmtDb(b.gain) + 'dB';
+    c.hz.textContent = fmtHz(b.freq); c.hzInp.value = Math.round(b.freq);
+    c.qv.textContent = 'Q ' + num(b.q, 1);
+    c.col.classList.toggle('ss-bypass', !!b.bypass);
   }
+  if (ui.bb) selectBand(ui.selBand);
 }
 
 
@@ -1300,7 +1670,7 @@ function buildIOPage(p) {
 }
 
 function buildLibPage(p) {
-  var g = group('预设分享'); p.appendChild(g);
+  var g = group('配置导入导出'); p.appendChild(g);
   g.appendChild(el('p', 'ss-hint', '导出当前配置成 JSON 发给别人，或粘贴别人的 JSON 导入'));
   var r = el('div', 'ss-row2');
   var exp = el('button', 'ss-btn', '导出'); exp.addEventListener('click', function (e) { e.preventDefault(); exportPreset(); });
@@ -1323,7 +1693,7 @@ function buildLibPage(p) {
     e.preventDefault();
     state.modules.eq = { bands: defaultBands() };
     state.modules.input.gain = 0; state.preset = 'off';
-    saveState(); applyAll(); ui.eqDirty = true; toast('校已清空', 'ok');
+    saveStateNow(); applyAll(); syncUI(); ui.eqDirty = true; toast('校已清空', 'ok');
   });
   r2.appendChild(imp2); r2.appendChild(clr); g2.appendChild(r2);
   ui.aeqStat = el('div', 'ss-stat', ''); g2.appendChild(ui.aeqStat);
@@ -1355,7 +1725,7 @@ function importAutoEQ() {
   state.modules.eq = { bands: bands };
   state.modules.input.gain = clamp(r.preamp, -24, 24);
   state.preset = 'imported'; state.smart = false; state.ab = null;
-  saveState(); applyAll(); ui.eqDirty = true;
+  saveStateNow(); applyAll(); syncUI(); ui.eqDirty = true;
   if (ui.aeqStat) ui.aeqStat.textContent = '已导入 ' + r.filters.length + ' 段，Preamp ' + r.preamp + ' dB';
   toast('AutoEQ 已导入 ' + r.filters.length + ' 段', 'ok');
 }
@@ -1376,7 +1746,7 @@ function importPreset() {
     state.intensity = o.intensity != null ? o.intensity : 100;
     if (!state.modules.eq || !Array.isArray(state.modules.eq.bands) || state.modules.eq.bands.length !== 10) state.modules.eq = { bands: defaultBands() };
     state.preset = 'imported'; state.smart = false; state.ab = null;
-    saveState(); applyAll(); syncBands(); ui.eqDirty = true;
+    saveStateNow(); applyAll(); syncUI(); syncBands(); ui.eqDirty = true;
     if (ui.stat) ui.stat.textContent = '导入成功';
     toast('导入成功', 'ok');
   } catch (e) { if (ui.stat) ui.stat.textContent = '导入失败：' + e.message; toast('导入失败', 'off'); }
@@ -1407,7 +1777,7 @@ function applyUserPreset(name) {
     state.modules.eq = { bands: defaultBands() };
   }
   state.preset = 'user:' + name; state.smart = false; state.ab = null;
-  saveState(); applyAll(); syncBands(); ui.eqDirty = true;
+  saveStateNow(); applyAll(); syncUI(); syncBands(); ui.eqDirty = true;
   toast('已应用：' + name, 'ok');
 }
 function renderUserPresets() {
@@ -1440,25 +1810,39 @@ function openIRPicker() {
   inp.click();
 }
 
-// ---------------- EQ 拖点 ----------------
+// ---------------- EQ 拖点（SVG 坐标 = viewBox 坐标） ----------------
 function bindEQDrag() {
   var drag = -1;
-  function pt(e) { var r = ui.eqCanvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * ui.eqCanvas.width / r.width, y: (e.clientY - r.top) * ui.eqCanvas.height / r.height }; }
+  function pt(e) {
+    var r = ui.eqCanvas.getBoundingClientRect();
+    var vb = (ui.eqCanvas.getAttribute('viewBox') || '0 0 800 300').split(' ').map(Number);
+    return { x: (e.clientX - r.left) * vb[2] / r.width, y: (e.clientY - r.top) * vb[3] / r.height };
+  }
   ui.eqCanvas.addEventListener('pointerdown', function (e) {
-    var q = pt(e), best = -1, bd = 26;
-    state.modules.eq.bands.forEach(function (b, i) { var c = eqCanvasPos(b, i), d = Math.hypot(c.x - q.x, c.y - q.y); if (d < bd) { bd = d; best = i; } });
-    if (best >= 0) { drag = best; try { ui.eqCanvas.setPointerCapture(e.pointerId); } catch (er) {} }
+    var q = pt(e), best = -1, bd = 28;
+    state.modules.eq.bands.forEach(function (b, i) { var c = eqCanvasPos(b, i, ui.eqTotalDb), d = Math.hypot(c.x - q.x, c.y - q.y); if (d < bd) { bd = d; best = i; } });
+    if (best >= 0) { pushUndo(); drag = best; selectBand(best); try { ui.eqCanvas.setPointerCapture(e.pointerId); } catch (er) {} }
   });
   ui.eqCanvas.addEventListener('pointermove', function (e) {
     if (drag < 0) return;
-    var q = pt(e), W = ui.eqCanvas.width, H = ui.eqCanvas.height, b = state.modules.eq.bands[drag];
+    var q = pt(e), vb = (ui.eqCanvas.getAttribute('viewBox') || '0 0 800 300').split(' ').map(Number);
+    var W = vb[2], H = vb[3], amp = H / 2 - 14, b = state.modules.eq.bands[drag];
+    var axisMax = ui.eqAxisMax || 12;
     b.freq = Math.round(clamp(20 * Math.pow(1000, q.x / W), 20, 20000));
-    b.gain = +clamp((H / 2 - q.y) / (H / 2 - 10) * 15 - knobDbAt(b.freq), -15, 15).toFixed(1);
-    applyEQ(); ui.eqDirty = true; drawEQCurve();
+    var targetDb = clamp((H / 2 - q.y) / amp * axisMax, -axisMax, axisMax);
+    var others = knobDbAt(b.freq), fs = (ctx && ctx.sampleRate) || 44100, k = clamp(state.intensity, 0, 100) / 100;
+    for (var i = 0; i < state.modules.eq.bands.length; i++) {
+      if (i === drag) continue;
+      var ob = state.modules.eq.bands[i], cf = eqCoefs({ type: ob.type, freq: ob.freq || EQ_FREQS[i], gain: ob.bypass ? 0 : (ob.gain || 0) * k, q: ob.q || 1 }, fs);
+      others += coefMagDb(cf, b.freq, fs);
+    }
+    b.gain = +clamp((targetDb - others) / (k || 1), -15, 15).toFixed(1);
+    applyEQ(); syncBands(); ui.eqDirty = true; drawEQCurve();
     var c = ui.bandCtl[drag];
-    if (c) { c.gain.value = b.gain; c.gv.textContent = num(b.gain, 1) + 'dB'; c.freq.set(b.freq); }
+    if (c) { c.gain.value = b.gain; c.gv.textContent = fmtDb(b.gain) + 'dB'; c.hz.textContent = fmtHz(b.freq); }
+    selectBand(drag);
   });
-  ui.eqCanvas.addEventListener('pointerup', function () { if (drag >= 0) { drag = -1; toast('频段已更新'); } });
+  ui.eqCanvas.addEventListener('pointerup', function () { if (drag >= 0) { drag = -1; saveStateNow(); } });
 }
 // 旋钮低架/高架/轮廓在某个频率上的增益，用于曲线和圆点对齐
 function knobDbAt(f) {
@@ -1471,19 +1855,23 @@ function knobDbAt(f) {
     + a / (1 + Math.pow(6500 / f, 2))
     + c * Math.exp(-(ratio * ratio) / (2 * 1.2 * 1.2 * 0.32));
 }
-function eqCanvasPos(b, i) {
-  var W = ui.eqCanvas.width, H = ui.eqCanvas.height;
+function eqCanvasPos(b, i, totalDb) {
+  var vb = (ui.eqCanvas.getAttribute('viewBox') || '0 0 800 300').split(' ').map(Number);
+  var W = vb[2], H = vb[3];
   var f = clamp(b.freq || EQ_FREQS[i], 20, 20000);
-  return { x: Math.log(f / 20) / Math.log(1000) * W, y: H / 2 - clamp((b.gain || 0) + knobDbAt(f), -15, 15) / 15 * (H / 2 - 10) };
+  var db = typeof totalDb === 'function' ? totalDb(f) : clamp((b.gain || 0) + knobDbAt(f), -15, 15);
+  return { x: Math.log(f / 20) / Math.log(1000) * W, y: H / 2 - db / 15 * (H / 2 - 14) };
 }
 
-﻿
+
 // ---------------- A/B ----------------
 function toggleAB() {
-  if (state.ab) { state.modules = state.ab; state.ab = null; }
-  else { state.ab = deepClone(state.modules); state.modules = defaultState().modules; }
+  // 连同顶部快捷旋钮一起对照，否则 A/B 只切了一半
+  var cur = { modules: deepClone(state.modules), knobs: deepClone(state.knobs || { bass: 0, air: 0 }) };
+  if (state.ab) { state.modules = state.ab.modules; state.knobs = state.ab.knobs; state.ab = null; }
+  else { state.ab = cur; state.modules = defaultState().modules; state.knobs = { bass: 0, air: 0 }; }
   if (!Array.isArray(state.modules.eq.bands) || state.modules.eq.bands.length !== 10) state.modules.eq = { bands: defaultBands() };
-  state.smart = false; saveState(); applyAll();
+  state.smart = false; saveStateNow(); applyAll(); syncUI();
   toast(state.ab ? 'B · 原音' : 'A · 我的调音', state.ab ? 'off' : 'ok');
 }
 
@@ -1510,16 +1898,18 @@ function ensureUI() {
 
   ui.panel = buildPanel();
   document.body.appendChild(ui.panel);
-  buildPresetSide(ui.side);
-  buildHero(ui.hero);
-  buildEQPage(page(ui.pages, 'eq'));
+  buildPresetSide(page(ui.pages, 'lib'));
+  buildHero(page(ui.pages, 'hero'));
   buildDynPage(page(ui.pages, 'dyn'));
   buildSpacePage(page(ui.pages, 'space'));
   buildStereoPage(page(ui.pages, 'stereo'));
   buildIOPage(page(ui.pages, 'io'));
   buildLibPage(page(ui.pages, 'lib'));
-  switchTab(state.tab === 'presets' ? 'eq' : (state.tab || 'eq'));
-  syncBands(); renderUserPresets(); updateUI(); ui.eqDirty = true;
+  switchTab(state.tab === 'presets' || state.tab === 'eq' ? 'hero' : (state.tab || 'hero'));
+  syncBands(); syncCtrls(); renderUserPresets(); renderSimple(); syncCtrls(); updateUI(); ui.eqDirty = true;
+  drawEQCurve();
+  // 上次状态是打开面板时，启动后就要把渲染循环跑起来，否则曲线/电平不刷新
+  if (state.open) { fitPlayerGap(); if (ui.fitEQCanvas) ui.fitEQCanvas(); startLoop(); sampleLevels(); updateDiag(); }
   // 任何调参动作自动开总开关，避免「关了以后调半天没反应」
   ['input', 'change', 'click'].forEach(function (ev) { ui.panel.addEventListener(ev, autoEnable, true); });
 }
@@ -1527,7 +1917,7 @@ function ensureUI() {
 function togglePanel() {
   state.open = !state.open; saveState();
   if (ui.panel) ui.panel.classList.toggle('ss-hidden', !state.open);
-  if (state.open) { fitPlayerGap(); startLoop(); } else { stopLoop(); }
+  if (state.open) { fitPlayerGap(); if (ui.fitEQCanvas) ui.fitEQCanvas(); startLoop(); sampleLevels(); updateDiag(); drawEQCurve(); } else { stopLoop(); }
   updateUI();
 }
 
@@ -1547,12 +1937,15 @@ function updateUI() {
   for (var i = 0; i < btns.length; i++) btns[i].classList.toggle('ss-on', btns[i].getAttribute('data-id') === state.preset);
   var sb = ui.panel.querySelector('.ss-smart'); if (sb) sb.classList.toggle('ss-on', state.smart);
   renderSimple();
-  if (ui.pw) { ui.pw.textContent = state.enabled ? '● 开' : '○ 关'; ui.pw.classList.toggle('ss-on', state.enabled); ui.pw.classList.toggle('ss-off', !state.enabled); }
+  if (ui.pw) { ui.pw.textContent = state.enabled ? '● 已启用' : '○ 已停用'; ui.pw.classList.toggle('ss-on', state.enabled); ui.pw.classList.toggle('ss-off', !state.enabled); }
+  if (ui.btn) ui.btn.classList.toggle('ss-on', state.enabled);
+  if (ui.presetSel) ui.presetSel.value = state.preset;
   if (ui.btn) ui.btn.classList.toggle('ss-on', state.enabled);
   if (ui.status) {
     var nm = state.preset === 'smart' ? '智能调音' : (state.preset.indexOf('user:') === 0 ? state.preset.slice(5) : (state.preset === 'imported' ? '导入配置' : findPreset(state.preset).name));
     ui.status.textContent = (state.enabled ? '● 开启' : '○ 已关闭 · 调参自动开启') + ' · ' + nm + ' · 强度 ' + state.intensity + '%' + (state.smart ? ' · 智能' : '') + (state.ab ? ' · B' : '');
   }
+  if (typeof syncUI === 'function') syncUI();
 }
 
 // ---------------- 渲染循环（只在面板打开时跑） ----------------
@@ -1563,7 +1956,7 @@ function startLoop() {
     if (!state.open) { ui.raf = null; return; }
     sampleLevels();
     drawViz();
-    if (ui.eqDirty && ui.tab === 'eq') drawEQCurve();
+    if (ui.eqDirty || ui.svg) drawEQCurve();
     if (t - lastDiag > 500) { lastDiag = t; updateDiag(); }
     ui.raf = requestAnimationFrame(tick);
   };
@@ -1650,41 +2043,6 @@ function coefMagDb(cf, f, fs) {
   return 10 * Math.log10(Math.max(1e-12, num / den));
 }
 
-function drawEQCurve() {
-  if (!ui.eqc || !ui.eqCanvas) return;
-  if (!state.modules.eq || !Array.isArray(state.modules.eq.bands)) state.modules.eq = { bands: defaultBands() };
-  var c = ui.eqc, W = ui.eqCanvas.width, H = ui.eqCanvas.height, mid = H / 2, amp = H / 2 - 10;
-  c.clearRect(0, 0, W, H);
-  // 网格
-  c.strokeStyle = 'rgba(255,255,255,.06)'; c.lineWidth = 1;
-  for (var g = -10; g <= 10; g += 5) { var gy = mid - g / 15 * amp; c.beginPath(); c.moveTo(0, gy); c.lineTo(W, gy); c.stroke(); }
-  for (var fx = 100; fx <= 10000; fx *= 10) { var gx = Math.log(fx / 20) / Math.log(1000) * W; c.beginPath(); c.moveTo(gx, 0); c.lineTo(gx, H); c.stroke(); }
-  // 曲线，用真实 biquad 幅频响应
-  var bands = state.modules.eq.bands, k = clamp(state.intensity, 0, 100) / 100;
-  var fs = (ctx && ctx.sampleRate) || 44100;
-  var coefs = bands.map(function (b, i) {
-    return eqCoefs({ type: b.type, freq: b.freq || EQ_FREQS[i], gain: (b.gain || 0) * k, q: b.q || 1 }, fs);
-  });
-  c.strokeStyle = '#5eead4'; c.lineWidth = 2.5; c.beginPath();
-  for (var x = 0; x <= W; x += 2) {
-    var f = 20 * Math.pow(1000, x / W), sum = 0;
-    for (var i = 0; i < coefs.length; i++) sum += coefMagDb(coefs[i], f, fs);
-    // 顶部旋钮的低架/高架也算进曲线，看到的和听到的一致
-    sum += knobDbAt(f);
-    var y = mid - clamp(sum, -16, 16) / 15 * amp;
-    if (x === 0) c.moveTo(x, y); else c.lineTo(x, y);
-  }
-  c.stroke();
-  // 圆点
-  for (var j = 0; j < bands.length; j++) {
-    var pt = eqCanvasPos(bands[j], j);
-    c.beginPath(); c.arc(pt.x, pt.y, 6, 0, 6.2832);
-    c.fillStyle = '#0f172a'; c.fill();
-    c.lineWidth = 2.5; c.strokeStyle = '#5eead4'; c.stroke();
-  }
-  ui.eqDirty = false;
-}
-
 function diagText() {
   return (claimed ? '已接管' : '等待播放') + ' · ' + (ctx ? ctx.state : '-') + ' · 链' + diag.chain +
     ' · ' + dbVal() + 'dB · ' + state.preset + (diag.err !== '-' ? ' · ' + diag.err : '');
@@ -1692,10 +2050,21 @@ function diagText() {
 function updateDiag() { if (ui.diag) ui.diag.textContent = diagText(); }
 // ---------------- 调试句柄 ----------------
 window.__ss = {
-  diag: function () { return { installed: true, audio: claimed ? 'captured' : 'none', src: diag.src, ctx: ctx ? ctx.state : 'none',
-    chain: diag.chain, rms: +rms.toFixed(4), peak: +peak.toFixed(4), preset: state.preset, intensity: state.intensity,
-    enabled: state.enabled, smart: state.smart, ab: !!state.ab, tab: state.tab, err: diag.err, open: state.open,
-    lastSmart: window.__ss_lastSmart || null }; },
+  diag: function () {
+    // 诊断直接读输出分析器，不依赖面板打开时的 rAF 采样
+    if (nodes && nodes.analyser && rmsBuf) {
+      try {
+        nodes.analyser.getFloatTimeDomainData(rmsBuf);
+        var s = 0, p = 0;
+        for (var i = 0; i < rmsBuf.length; i++) { s += rmsBuf[i] * rmsBuf[i]; var av = Math.abs(rmsBuf[i]); if (av > p) p = av; }
+        rms = Math.sqrt(s / rmsBuf.length); peak = p;
+      } catch (e) {}
+    }
+    return { installed: true, audio: claimed ? 'captured' : 'none', src: diag.src, ctx: ctx ? ctx.state : 'none',
+      chain: diag.chain, rms: +rms.toFixed(4), peak: +peak.toFixed(4), preset: state.preset, intensity: state.intensity,
+      enabled: state.enabled, smart: state.smart, ab: !!state.ab, tab: state.tab, err: diag.err, open: state.open,
+      lastSmart: window.__ss_lastSmart || null };
+  },
   params: function () {
     if (!nodes) return null;
     return { eq: nodes.eq.map(function (f) { return +f.gain.value.toFixed(2); }), eqTypes: nodes.eq.map(function (f) { return f.type; }),
@@ -1710,6 +2079,18 @@ window.__ss = {
       input: +nodes.input.gain.value.toFixed(3), output: +nodes.output.gain.value.toFixed(3), vol: +nodes.vol.gain.value.toFixed(3) };
   },
   state: function () { return deepClone(state.modules); },
+  wire: function () {
+    var d = { claimed: !!claimed, how: diag.how, enabled: state.enabled, enabledApplied: enabledApplied,
+      wired: !nodes ? 'no-nodes' : (wiredTo === nodes.input ? 'chain' : (wiredTo === nodes.bypass ? 'bypass' : String(wiredTo))),
+      src: diag.src, ctx: ctx ? ctx.state : 'none', err: diag.err };
+    try { srcNode.disconnect(); } catch (e) {}
+    wiredTo = null; enabledApplied = null;
+    applyEnabled();
+    d.after = !nodes ? 'no-nodes' : (wiredTo === nodes.input ? 'chain' : (wiredTo === nodes.bypass ? 'bypass' : String(wiredTo)));
+    return d;
+  },
+  disconnectOnly: function () { try { srcNode.disconnect(); } catch (e) { return String(e); } wiredTo = null; return 'disconnected'; },
+  rmsRaw: function () { try { const b = new Float32Array(nodes.analyser.fftSize); nodes.analyser.getFloatTimeDomainData(b); let s = 0; for (let i = 0; i < b.length; i++) s += b[i] * b[i]; return { rms: +Math.sqrt(s / b.length).toFixed(5), cur: window.__ss_el ? window.__ss_el.currentTime : null }; } catch (e) { return String(e); } },
   apply: function (id) { applyPreset(id); return window.__ss.diag(); },
   set: function (mod, key, val) { if (!state.modules[mod]) return null; state.modules[mod][key] = val; applyAll(); return window.__ss.params(); },
   setEQ: function (i, obj) { if (!state.modules.eq.bands[i]) return null; for (var k in obj) state.modules.eq.bands[i][k] = obj[k]; applyEQ(); syncBands(); ui.eqDirty = true; drawEQCurve(); return window.__ss.params().eq; },
@@ -1751,7 +2132,9 @@ window.__ss = {
     applyExcite: function () { applyExcite(); }, applyKnobs: function () { applyKnobs(); }, applyComp: function () { applyComp(); }, applyReverb: function () { applyReverb(); },
     applyStereo: function () { applyStereo(); }, applyCrossfeed: function () { applyCrossfeed(); }, updateUI: function () { updateUI(); }, syncBands: function () { syncBands(); },
     renderSimple: function () { renderSimple(); }, makeIR: function (ir, s) { return makeIR(IR_DEFS[ir] || IR_DEFS.room, s); },
-    bassCurve: function (a) { return bassCurve(a); }, makeCurve: function (k, d) { return makeCurve(k, d); } }
+    bassCurve: function (a) { return bassCurve(a); }, makeCurve: function (k, d) { return makeCurve(k, d); },
+    eqTotalDb: function (f) { return ui.eqTotalDb ? ui.eqTotalDb(f) : 0; },
+    drawEQCurve: function () { drawEQCurve(); } }
 };
 
 // ---------------- 启动 ----------------
@@ -1769,7 +2152,7 @@ window.addEventListener('hashchange', function () {
   else if (!ui.panel) ensureUI();
 });
 document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && state.open) { e.preventDefault(); togglePanel(); } }, true);
-window.addEventListener('resize', function () { if (state.open) fitPlayerGap(); });
+window.addEventListener('resize', function () { if (state.open) fitPlayerGap(); if (ui.fitEQCanvas) ui.fitEQCanvas(); });
 if (console && console.log) console.log(LOG + ' SonicScape 已加载');
 })();
 
