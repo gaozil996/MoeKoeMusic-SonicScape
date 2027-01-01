@@ -48,28 +48,66 @@ function harmCurve(amount) {
 // 保证湿声有明确能量（旧版 normalize=true + 短 IR 导致混响几乎听不见）。
 function makeIR(def, size) {
   var rate = ctx.sampleRate;
-  var len = Math.max(1, Math.floor(rate * Math.min(6.0, def.len * (size / 2.0))));
+  size = clamp(size || 2, 0.5, 6);
+  if (!def || def.rt === 0 || def.ir === 'none') {
+    var b0 = ctx.createBuffer(2, Math.max(1, Math.floor(rate * 0.02)), rate);
+    return b0;
+  }
+  // 每个空间按自己的 RT60、预延时、亮度、立体声宽度、早期反射密度、调制深度生成：
+  // 教堂最长最暗最湿；钢板短而极亮、几乎无早期反射；弹簧带梳状与颤音；
+  // 小房间短促贴耳；舞台中等偏亮带几次明显反射；音乐厅长而宽。
+  var rt = Math.max(0.08, def.rt * (0.55 + 0.45 * size / 2));
+  var pre = def.pre * (0.6 + 0.4 * size / 2);
+  var len = Math.max(1, Math.floor(rate * Math.min(6.0, rt * 1.25)));
   var buf = ctx.createBuffer(2, len, rate);
-  var pre = Math.floor(rate * def.pre);
-  var energy = 0;
-  for (var ch = 0; ch < 2; ch++) {
-    var d = buf.getChannelData(ch);
-    for (var i = 0; i < len; i++) {
-      if (i < pre) { d[i] = 0; continue; }
-      var t = (i - pre) / (len - pre);
-      // 前段更密（早期反射），后段衰减；加一点点前置脉冲让尾音更实
-      var decay = Math.pow(1 - t, def.decay);
-      var v = (Math.random() * 2 - 1) * decay;
-      d[i] = v;
-      energy += v * v;
+  var preN = Math.floor(rate * pre);
+  var bright = clamp(def.bright == null ? 0.5 : def.bright, 0, 1);
+  var width = clamp(def.width == null ? 0.8 : def.width, 0, 1);
+  var erCount = def.er | 0;
+  var mod = clamp(def.mod || 0, 0, 1);
+  // 早期反射：每个声道在 pre 后 3~45ms 放 erCount 个稀疏脉冲，幅度递减
+  var erL = new Float32Array(len), erR = new Float32Array(len);
+  for (var e = 0; e < erCount; e++) {
+    var off = Math.floor(rate * (0.003 + 0.045 * Math.pow((e + 1) / (erCount + 1), 1.3) * (0.6 + 0.4 * size / 2)));
+    var amp = 0.55 * Math.pow(0.72, e) * (0.7 + 0.6 * Math.random());
+    var iL = preN + off, iR = preN + off + Math.floor((Math.random() - 0.5) * rate * 0.004);
+    if (iL < len) erL[iL] += (Math.random() < 0.5 ? -amp : amp);
+    if (iR < len) erR[iR] += (Math.random() < 0.5 ? -amp : amp);
+  }
+  // 主体扩散噪声：指数衰减 + 一阶低通做明暗 + 轻微调幅做弹簧/钢板
+  var a = 0.06 + 0.9 * bright * bright;   // 低通系数，越小越暗
+  var fm = 3 + Math.random() * 5;
+  var lpl = 0, lpr = 0, energy = 0;
+  for (var i = preN; i < len; i++) {
+    var t = (i - preN) / (len - preN);
+    var tt = (i - preN) / rate;
+    var decay = Math.exp(-6.908 * tt / rt);       // 到 rt 处衰减 60dB
+    var shape = Math.min(1, tt / 0.012);          // 开头 12ms 渐入，避免硬切
+    var common = (Math.random() * 2 - 1);
+    var nL = Math.random() * 2 - 1, nR = Math.random() * 2 - 1;
+    // 宽度：width 小则两声道更接近，width 1 完全独立
+    var wL = nL * width + common * (1 - width);
+    var wR = nR * width + common * (1 - width);
+    if (mod > 0.01) {
+      var m = 1 + mod * 0.55 * Math.sin(2 * Math.PI * fm * tt);
+      wL *= m; wR *= m;
+    }
+    lpl += (wL - lpl) * a; lpr += (wR - lpr) * a;
+    var vL = lpl * decay * shape, vR = lpr * decay * shape;
+    if (i < len) { erL[i] += vL; erR[i] += vR; }
+    energy += (vL * vL + vR * vR) * 0.5;
+  }
+  // 弹簧：额外的短延迟梳状（金属弹簧感），其余空间 mod 低基本听不出
+  if (mod > 0.5) {
+    var d1 = Math.floor(rate * 0.017), d2 = Math.floor(rate * 0.031);
+    for (var k = d2; k < len; k++) {
+      erL[k] += (erL[k - d1] * 0.45 + erL[k - d2] * 0.3) * 0.5;
+      erR[k] += (erR[k - d1] * 0.45 + erR[k - d2] * 0.3) * 0.5;
     }
   }
-  // 归一化到总能量 1，卷积后湿声电平可控
-  var scale = energy > 0 ? 1 / Math.sqrt(energy / 2) : 1;
-  for (var c2 = 0; c2 < 2; c2++) {
-    var dd = buf.getChannelData(c2);
-    for (var k = 0; k < len; k++) dd[k] *= scale;
-  }
+  var dL = buf.getChannelData(0), dR = buf.getChannelData(1);
+  var scale = energy > 0 ? 1 / Math.sqrt(energy) : 1;
+  for (var j = 0; j < len; j++) { dL[j] = erL[j] * scale; dR[j] = erR[j] * scale; }
   return buf;
 }
 function propDesc(proto, name) {
@@ -110,9 +148,11 @@ function buildChain() {
   // 激励/饱和：干湿互补 crossfade，前置增益推进曲线
   N.exciteSum = ctx.createGain();
   N.exciteDrive = ctx.createGain(); N.exciteDrive.gain.value = 3;
+  N.exciteHP = ctx.createBiquadFilter(); N.exciteHP.type = 'highpass'; N.exciteHP.frequency.value = 140; N.exciteHP.Q.value = 0.7; // 激励前切掉低频，避免饱和互调发糊
   N.exciteWS = ctx.createWaveShaper(); N.exciteWS.curve = makeCurve('off', 0); N.exciteWS.oversample = '4x';
   N.exciteDry = ctx.createGain(); N.exciteDry.gain.value = 1;
   N.exciteWet = ctx.createGain(); N.exciteWet.gain.value = 0;
+  N.exciteTone = ctx.createBiquadFilter(); N.exciteTone.type = 'lowpass'; N.exciteTone.frequency.value = 7000; N.exciteTone.Q.value = 0.5; // 饱和后收一点高频毛刺
   N.air = ctx.createBiquadFilter(); N.air.type = 'highshelf'; N.air.frequency.value = 8500; N.air.gain.value = 0;
   // 音色层：24Hz 清理 -> 静态低架 -> 动态低架 -> 高架 -> 中高轮廓 -> 齿音保护 -> 等响补偿
   N.knobHP = ctx.createBiquadFilter(); N.knobHP.type = 'highpass'; N.knobHP.frequency.value = 24; N.knobHP.Q.value = 0;
@@ -128,10 +168,12 @@ function buildChain() {
   N.compPre = ctx.createGain(); N.compPre.gain.value = 1;
   N.comp = ctx.createDynamicsCompressor();
   N.comp.knee.value = 4; N.comp.attack.value = 0.003; N.comp.release.value = 0.18;
+  N.compTrim = ctx.createGain();   // 抵消浏览器压缩器自带的隐性补偿增益，防止预设一开就炸
   N.makeup = ctx.createGain();
   N.limiter = ctx.createDynamicsCompressor();
   N.limiter.threshold.value = -1; N.limiter.knee.value = 0; N.limiter.ratio.value = 20;
   N.limiter.attack.value = 0.003; N.limiter.release.value = 0.25;
+  N.limiterTrim = ctx.createGain();   // 抵消限幅器自带的隐性补偿，天花板才真的等于设定值
   // 左右声道独立监测，用来验证 crossfeed 和 M/S 真的在动
   N.lrSplit = ctx.createChannelSplitter(2);
   N.lrAnL = ctx.createAnalyser(); N.lrAnL.fftSize = 2048; N.lrAnL.smoothingTimeConstant = 0.5;
@@ -158,6 +200,8 @@ function buildChain() {
   N.s2l = mono(ctx.createGain()); N.s2l.gain.value = 0.7071;
   N.s2r = mono(ctx.createGain()); N.s2r.gain.value = -0.7071;
   N.outMerge = ctx.createChannelMerger(2);
+  // 级间直通中继：M/S 与 Crossfeed 关闭时信号直接穿过这里，不进入已断开的矩阵
+  N.xfIn = ctx.createGain(); N.xfIn.gain.value = 1;
   // Crossfeed（bs2b / Bauer 近似）：对侧信号 700Hz 低通后串入，耳机久听不累
   N.xfSplit = ctx.createChannelSplitter(2);
   N.xfMerge = ctx.createChannelMerger(2);
@@ -177,58 +221,125 @@ function buildChain() {
   N.kwAn = ctx.createAnalyser(); N.kwAn.fftSize = 2048; N.kwAn.smoothingTimeConstant = 0;
   N.kwBuf = new Float32Array(N.kwAn.fftSize);
 
-  // ---- 连线 ----
-  N.input.connect(N.bassSum);
-  N.input.connect(N.kwShelf); N.kwShelf.connect(N.kwHP); N.kwHP.connect(N.kwAn);
-  N.input.connect(N.bassLP); N.bassLP.connect(N.bassDrive); N.bassDrive.connect(N.bassWS);
+  // ---- 固定连线（不随模块开关变化的部分） ----
+  N.kwShelf.connect(N.kwHP); N.kwHP.connect(N.kwAn);
+  N.bassLP.connect(N.bassDrive); N.bassDrive.connect(N.bassWS);
   N.bassWS.connect(N.bassBP); N.bassBP.connect(N.bassGain); N.bassGain.connect(N.bassSum);
-  N.bassSum.connect(N.dynAn);
-  N.bassSum.connect(N.eq[0]);
   for (i = 0; i < N.eq.length - 1; i++) N.eq[i].connect(N.eq[i + 1]);
   var eqEnd = N.eq[N.eq.length - 1];
-  // 音色层：清理 -> 静态低架 -> 动态低架 -> 高架 -> 中高轮廓 -> 齿音保护 -> 补偿
-  eqEnd.connect(N.knobHP); N.knobHP.connect(N.knobBass); N.knobBass.connect(N.dynBass); N.dynBass.connect(N.knobAir);
+  eqEnd.connect(N.knobHP);
+  // 音色层固定串联，进入端由 rewireChain 按需接到 knobBass 或直通 knobTrim
+  N.knobBass.connect(N.dynBass); N.dynBass.connect(N.knobAir);
   N.knobAir.connect(N.contour); N.contour.connect(N.deess); N.deess.connect(N.knobTrim);
-  N.contour.connect(N.deessAn);  // 激励：干路(1-w) 与 饱和湿路(w) 互补汇入 exciteSum
-  N.knobTrim.connect(N.exciteDry); N.exciteDry.connect(N.exciteSum);
-  N.knobTrim.connect(N.exciteDrive); N.exciteDrive.connect(N.exciteWS); N.exciteWS.connect(N.exciteWet); N.exciteWet.connect(N.exciteSum);
-  N.exciteSum.connect(N.air); N.air.connect(N.compPre); N.compPre.connect(N.comp); N.comp.connect(N.makeup);
-  // 干湿
-  N.makeup.connect(N.master);
-  N.makeup.connect(N.revSend); N.revSend.connect(N.predelay); N.predelay.connect(N.conv); N.conv.connect(N.revReturn); N.revReturn.connect(N.master);
-  // M/S 编码
-  N.master.connect(N.msSplit);
+  // 激励湿路固定串联，干路与湿路汇入 exciteSum；是否进入这一支由 rewireChain 决定
+  N.exciteHP.connect(N.exciteDrive); N.exciteDrive.connect(N.exciteWS); N.exciteWS.connect(N.exciteTone); N.exciteTone.connect(N.exciteWet); N.exciteWet.connect(N.exciteSum);
+  N.exciteDry.connect(N.exciteSum);
+  N.air.connect(N.compPre);
+  N.compPre.connect(N.comp); N.comp.connect(N.compTrim); N.compTrim.connect(N.makeup);
+  // 混响湿路固定串联，发送端由 rewireChain 按需接到 makeup
+  N.revSend.connect(N.predelay); N.predelay.connect(N.conv); N.conv.connect(N.revReturn); N.revReturn.connect(N.master);
+  // M/S 内部固定
   N.msSplit.connect(N.l2m, 0, 0); N.msSplit.connect(N.r2m, 1, 0);
   N.msSplit.connect(N.l2s, 0, 0); N.msSplit.connect(N.r2s, 1, 0);
   N.l2m.connect(N.mid); N.r2m.connect(N.mid);
   N.l2s.connect(N.side); N.r2s.connect(N.side);
   N.side.connect(N.sideHP);
-  // M/S 解码
   N.mid.connect(N.m2l); N.mid.connect(N.m2r);
   N.sideHP.connect(N.s2l); N.sideHP.connect(N.s2r);
   N.m2l.connect(N.outMerge, 0, 0); N.s2l.connect(N.outMerge, 0, 0);
   N.m2r.connect(N.outMerge, 0, 1); N.s2r.connect(N.outMerge, 0, 1);
-  // Crossfeed：直通 + 对侧低通串入
-  N.outMerge.connect(N.xfSplit);
+  N.outMerge.connect(N.xfIn);
+  // Crossfeed 内部固定
   N.xfSplit.connect(N.xfDryL, 0); N.xfDryL.connect(N.xfMerge, 0, 0);
   N.xfSplit.connect(N.xfDryR, 1); N.xfDryR.connect(N.xfMerge, 0, 1);
   N.xfSplit.connect(N.xfLPl, 1); N.xfLPl.connect(N.xfGl); N.xfGl.connect(N.xfMerge, 0, 0);
   N.xfSplit.connect(N.xfLPr, 0); N.xfLPr.connect(N.xfGr); N.xfGr.connect(N.xfMerge, 0, 1);
-  // 输出
-  N.xfMerge.connect(N.output); N.output.connect(N.vol); N.vol.connect(N.limiter);
-  N.limiter.connect(N.analyser); N.analyser.connect(ctx.destination);
-  N.limiter.connect(N.lrSplit);
+  N.xfMerge.connect(N.output); N.output.connect(N.vol);
+  N.limiter.connect(N.limiterTrim);
+  N.limiterTrim.connect(N.lrSplit);
   N.lrSplit.connect(N.lrAnL, 0); N.lrSplit.connect(N.lrAnR, 1);
+  N.analyser.connect(ctx.destination);
+  // 各模块有效标志，apply* 更新后由 rewireChain 合并成一次位掩码比对，只有真正变化才重新接线
+  N._f = { enabled: !!state.enabled, bass: false, eq: false, tone: false, excite: false, air: false, comp: false, limiter: false, reverb: false, ms: false, cf: false, autoLoud: false, dyn: false };
+  N._mask = -1; N._dynTap = false;
 
   nodes = N;
   rmsBuf = new Float32Array(N.analyser.fftSize);
   freqBuf = new Float32Array(N.analyser.frequencyBinCount);
-  irCache['room:2'] = makeIR(IR_DEFS.room, 2.0); N.conv.buffer = irCache['room:2'];
+  // 混响 IR 改为用到才生成，首次接管不再在主线程预生成 2 秒卷积核
   diag.chain = 'ok';
+  rewireChain();
+}
+// 只把真正启用或非中性的模块留在音频图里；其余节点上游断开或下游不拉取，Web Audio 不再为空转处理
+var _rewireDefer = 0;
+function rewireChain() {
+  if (!nodes || !ctx) return;
+  if (_rewireDefer) return;
+  var N = nodes, f = N._f, en = !!state.enabled;
+  f.enabled = en;
+  var m = (en ? 1 : 0) | (f.bass ? 2 : 0) | (f.eq ? 4 : 0) | (f.tone ? 8 : 0) | (f.excite ? 16 : 0) | (f.air ? 32 : 0) | (f.comp ? 64 : 0) | (f.limiter ? 128 : 0) | (f.reverb ? 256 : 0) | (f.ms ? 512 : 0) | (f.cf ? 1024 : 0) | (f.autoLoud ? 2048 : 0) | (f.dyn ? 4096 : 0);
+  if (m === N._mask) return;
+  N._mask = m;
+  function off(n) { try { n.disconnect(); } catch (e) {} }
+  function on(a, b, outIdx, inIdx) { try { if (outIdx == null) a.connect(b); else a.connect(b, outIdx, inIdx == null ? 0 : inIdx); } catch (e) {} }
+  // 输入分路
+  off(N.input); on(N.input, N.bassSum);
+  if (f.bass) on(N.input, N.bassLP);
+  if (f.autoLoud) on(N.input, N.kwShelf);
+  // 低音谐波支路以 bassSum 汇合，EQ 或直通
+  off(N.bassSum);
+  if (f.dyn) on(N.bassSum, N.dynAn);
+  if (f.eq) on(N.bassSum, N.eq[0]); else on(N.bassSum, N.knobHP);
+  // 音色层以 knobHP 直通 knobTrim 或进入完整层
+  off(N.knobHP);
+  if (f.tone) on(N.knobHP, N.knobBass); else on(N.knobHP, N.knobTrim);
+  // 齿音分析只在动态低音工作时挂接
+  if (f.dyn !== N._dynTap) {
+    N._dynTap = f.dyn;
+    if (f.dyn) on(N.contour, N.deessAn); else { try { N.contour.disconnect(N.deessAn); } catch (e) {} }
+  }
+  // 激励与空气感：未启用时完全绕过 4x 过采样整形链
+  off(N.knobTrim);
+  if (f.excite) { on(N.knobTrim, N.exciteDry); on(N.knobTrim, N.exciteHP); }
+  else if (f.air) on(N.knobTrim, N.air);
+  else on(N.knobTrim, N.compPre);
+  off(N.exciteSum);
+  if (f.excite) { if (f.air) on(N.exciteSum, N.air); else on(N.exciteSum, N.compPre); }
+  // 压缩器：不压缩时只保留 compPre 增益与 makeup 补偿直通
+  off(N.compPre);
+  if (f.comp) on(N.compPre, N.comp); else on(N.compPre, N.makeup);
+  // 混响发送：只在有有效空间且湿度大于 0 时接通 Convolver
+  off(N.makeup); on(N.makeup, N.master);
+  if (f.reverb) on(N.makeup, N.revSend);
+  // M/S 与 Crossfeed 以中继 xfIn 汇合
+  off(N.master);
+  if (f.ms) on(N.master, N.msSplit); else on(N.master, N.xfIn);
+  off(N.xfIn);
+  if (f.cf) on(N.xfIn, N.xfSplit); else on(N.xfIn, N.output);
+  // 限幅器：关闭时 vol 直接到 limiterTrim（增益为 1）
+  off(N.vol);
+  if (f.limiter) on(N.vol, N.limiter); else on(N.vol, N.limiterTrim);
+  // 总开关关闭时断开整条音效链末端，浏览器从 destination 拉不到这条链，不再为空输入做 DSP
+  off(N.limiterTrim);
+  if (en) { on(N.limiterTrim, N.analyser); on(N.limiterTrim, N.lrSplit); }
+}
+// AudioParam 写入去重：拖动时同值不重复下发音频线程，平滑参数只在目标变化时排一次斜坡
+function rampP(p, v, tc) {
+  var k = '_ssR';
+  if (p[k] === v) return;
+  p[k] = v;
+  try { p.setTargetAtTime(v, ctx.currentTime, tc == null ? 0.03 : tc); } catch (e) { try { p.value = v; } catch (er) {} }
+}
+function setP(p, v) {
+  var k = '_ssV';
+  if (p[k] === v) return;
+  p[k] = v;
+  try { p.value = v; } catch (e) {}
 }
 function syncVolume() {
   if (!nodes || !claimed) return;
   var v = (claimed.muted === true) ? 0 : (claimed.volume || 1);
-  try { nodes.vol.gain.value = v; } catch (e) {}
-  try { if (nodes.bypassVol) nodes.bypassVol.gain.value = v; } catch (e) {}
+  setP(nodes.vol.gain, v);
+  if (nodes.bypassVol) setP(nodes.bypassVol.gain, v);
+  if (typeof kickLoop === 'function' && state.open) kickLoop();
 }
